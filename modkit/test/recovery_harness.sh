@@ -17,6 +17,12 @@ whence() {
     esac
     command -v "$1"
 }
+# Ubuntu's Rust coreutils (uutils) mkdir can report success for a directory
+# another process created a moment earlier, which breaks the mkdir-based log
+# allocation the concurrent test checks (seen 2026-11-28; os.mkdir on the same
+# host never duplicates). QNX's mkdir is not affected. Use GNU mkdir when the
+# host has it under that name.
+if command -v gnumkdir >/dev/null 2>&1; then mkdir() { command gnumkdir "$@"; }; fi
 date() { [[ $# -eq 0 ]] || return 8; echo 'Thu Jan 1 00:00:00 UTC 1970'; }
 mount() { echo FORBIDDEN_HOST_MOUNT >&2; return 90; }
 slay() { echo FORBIDDEN_HOST_SIGNAL >&2; return 90; }
