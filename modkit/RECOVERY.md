@@ -74,6 +74,37 @@ comparing the 4-byte header with `elf-magic.bin`, because counts cannot tell
 tier passes. `elf-magic.bin`, `selftest-original.bin` and the equal fixtures
 are tiny test data, not firmware executables.
 
+## Migration from older installs and cards
+
+Two things change for units and cards that met the older scripts:
+
+- **Leftover `.real` (install.sh).** This uninstaller copies `NAME.real` back
+  and keeps it, where the old one moved it. Before swapping in a wrapper,
+  `install.sh` therefore checks for a `NAME.real` next to a `NAME` that is a
+  program (ELF), not the mod's wrapper. Such a `.real` may predate a firmware
+  update or another mod, so it is never trusted: it is copied to
+  `Backup/NAME.real.stale.<ts>` (verified), removed, and the unit's `NAME` is
+  swapped as on a first install. The log says
+  `leftover .real: … (same as / differs from the program on the unit)` and the
+  manifest gets a `migrate` line. If the copy cannot be kept or verified,
+  that binary is not swapped this run. With the CarPlay hook off, only the
+  mod's own wrapper is ever replaced by `dio_manager.real`. The uninstaller
+  likewise leaves a `NAME` that is already a program alone
+  (`RESTORE_SKIP … already_a_program`), whatever `.real` sits next to it.
+- **Timestamp-named card backups (`migrate.sh`, every uninstall).** Copies
+  named `NAME.removed.YYYYMMDD_HHMMSS` or `NAME.wrapper.removed.<ts>` (old
+  uninstallers, and `install.sh` when it drops the CarPlay wrapper) are
+  renamed to `NAME.removed.<run-id>-<n>`, the manifest's `backup=` paths
+  follow the renames (matched by file name, so a card mounted under another
+  path still converts), and each rename is recorded as a `migrate` line. The
+  manifest as first found stays as `Backup/manifest.legacy.txt`, and each
+  run keeps its starting manifest in its log folder. The installer's
+  `NAME.original.<ts>` / `NAME.backup.<ts>` copies keep their names; it still
+  makes them that way. Only exact timestamp names are touched, so a second
+  run finds nothing (`MIGRATE_NONE`). `--check` only reports
+  `MIGRATE_PENDING files=N`. A failure never blocks the uninstall; the rest
+  is converted next time.
+
 The standard package builder already overlays the complete `modkit/Mods` tree,
 so it includes the helper scripts/fixtures. Existing packaged release archives
 are not silently rewritten by this change; rebuild them through the established

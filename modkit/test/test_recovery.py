@@ -2,7 +2,7 @@
 import argparse, json, os, shutil, subprocess, tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
-FILES = ('uninstall.sh', 'logging.sh', 'comparison.sh', 'elf-magic.bin', 'equal-a.bin', 'equal-b.bin', 'selftest-original.bin')
+FILES = ('uninstall.sh', 'logging.sh', 'comparison.sh', 'migrate.sh', 'elf-magic.bin', 'equal-a.bin', 'equal-b.bin', 'selftest-original.bin')
 CASES = [('', 0), ('backup', 4), ('corrupt_backup', 4), ('stage', 4), ('stage_dio', 4), ('corrupt_stage', 4), ('chmod_stage', 4), ('rename', 5), ('helper_backup', 6), ('jar_remove', 6), ('sync', 6), ('bad_original', 3), ('short_original', 3), ('header_read', 3), ('no_compare', 0), ('size_only', 0), ('weak_bad_original', 3), ('weak_corrupt_stage', 4), ('size_corrupt_stage', 4), ('missing_magic', 3), ('wrong_magic', 3), ('bundle_good', 0), ('bundle_always_equal', 0), ('bundle_prefix', 0), ('bundle_io', 0), ('hash_only', 0)]
 
 def bash_path(p):
@@ -54,6 +54,7 @@ def main():
         jars = logs[0] / 'sandbox-root/jars'
         if expected == 0:
             assert 'RESULT=SELFTEST_OK' in result
+            assert 'MIGRATE_DONE files=2 failed=0' in log, (fault, log)
             assert (apps / 'gal').read_bytes() == (apps / 'gal.real').read_bytes()
             assert (apps / 'dio_manager').read_bytes() == (apps / 'dio_manager.real').read_bytes()
             assert (jars / 'NaviCompass.jar').exists() and (jars / 'AppDevelopment.jar').exists()
@@ -83,7 +84,15 @@ def main():
     r = subprocess.run(command(upd, '--check'), capture_output=True, text=True, timeout=30)
     assert r.returncode == 0
     log = next((card / 'Logs/ClusterIntegration').glob('rollback-*/commands.log')).read_text(errors='replace')
-    assert 'RESULT=CHECK_OK' in log and 'FORBIDDEN_HOST_' not in log
+    assert 'RESULT=CHECK_OK' in log and 'FORBIDDEN_HOST_' not in log and 'MIGRATE_NONE' in log
+    # --check reports timestamp-named copies but renames nothing.
+    (upd / 'Backup').mkdir(exist_ok=True)
+    (upd / 'Backup/cluster.removed.20260101_120000').write_text('legacy')
+    r = subprocess.run(command(upd, '--check'), capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0
+    newest = sorted((card / 'Logs/ClusterIntegration').glob('rollback-*'), key=lambda d: int(d.name.split('-')[1]))[-1]
+    assert 'MIGRATE_PENDING files=1' in (newest / 'commands.log').read_text(errors='replace')
+    assert (upd / 'Backup/cluster.removed.20260101_120000').exists()
     assert not (upd.parent / 'uninstall.txt').exists()
     # Clock stays at 1970; mkdir must allocate unique concurrent log IDs.
     card, upd = setup('concurrent')

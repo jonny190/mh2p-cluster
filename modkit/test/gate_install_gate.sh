@@ -64,4 +64,40 @@ echo "=== manifest tail ==="; tail -6 "$MOD_PATH/Backup/manifest.txt" | sed 's/^
 echo "=== re-install after rollback (fresh .real, idempotent) ==="
 out=$(mksh "$MOD_PATH/install.sh" 2>&1); mksh "$MOD_PATH/install.sh" 2>&1 | grep -c "skip identical" | sed 's/^/    | skip-identical on 2nd run: /'
 [[ "$(cat /mnt/app/eso/bin/apps/gal.real)" == $'\177ELFGALBIN' ]] && echo "re-install preserves original      PASS" || echo "re-install preserves original      FAIL"
+
+A=/mnt/app/eso/bin/apps
+lastlog() { echo "$(ls -td "$SCR/fakesd/Logs/ClusterIntegration"/rollback-* | head -1)/commands.log"; }
+echo "=== migration: leftover .real after a verified uninstall ==="
+reset_tree; make_sd; export FAKE_RELEASE="MH2p_ER_AUG35_P2873"
+mksh "$MOD_PATH/install.sh" >/dev/null 2>&1; mksh "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+[[ -f $A/gal.real && "$(cat $A/gal)" == $'\177ELFGALBIN' ]] && echo "uninstall keeps gal.real by stock gal PASS" || echo "uninstall keeps gal.real by stock gal FAIL"
+printf '\177ELFGALBIN-NEW\n' > $A/gal                 # the firmware changed gal since
+printf '\177ELFDIO-OLD\n' > $A/dio_manager.real       # left over from an older install
+out=$(mksh "$MOD_PATH/install.sh" 2>&1)
+st=$(ls "$MOD_PATH/Backup" | grep '^gal\.real\.stale\.' | head -1)
+[[ "$(cat $A/gal.real)" == $'\177ELFGALBIN-NEW' && "$(head -1 $A/gal)" == '#!/bin/ksh' && -n "$st" && "$(cat "$MOD_PATH/Backup/$st")" == $'\177ELFGALBIN' ]] && echo "$out" | grep -q "leftover .real:    $A/gal.real (differs from the program on the unit)" \
+  && echo "install: stale gal.real kept on card, current gal swapped PASS" || { echo "install: stale gal.real migration FAIL"; echo "$out" | grep -E 'leftover|ERROR|preserve' | sed 's/^/    | /'; }
+st=$(ls "$MOD_PATH/Backup" | grep '^dio_manager\.real\.stale\.' | head -1)
+[[ "$(cat $A/dio_manager)" == $'\177ELFDIOBIN' && ! -f $A/dio_manager.real && -n "$st" ]] && echo "$out" | grep -q 'carplay hook:      OFF' \
+  && echo "install: leftover dio_manager.real never copied over stock (hook off) PASS" || echo "install: leftover dio_manager.real (hook off) FAIL"
+grep -q "migrate $A/gal.real stale=" "$MOD_PATH/Backup/manifest.txt" && echo "install: migration recorded in manifest PASS" || echo "install: migration recorded in manifest FAIL"
+mksh "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+[[ "$(cat $A/gal)" == $'\177ELFGALBIN-NEW' ]] && echo "uninstall restores the current original PASS" || echo "uninstall restores the current original FAIL"
+printf '\177ELFGALBIN-NEWER\n' > $A/gal; mksh "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+[[ "$(cat $A/gal)" == $'\177ELFGALBIN-NEWER' ]] && grep -q 'RESTORE_SKIP name=gal already_a_program leftover_real=yes' "$(lastlog)" \
+  && echo "uninstall never copies a leftover .real over stock PASS" || echo "uninstall never copies a leftover .real over stock FAIL"
+
+echo "=== migration: timestamp-named card backups -> run ids ==="
+reset_tree; make_sd; mksh "$MOD_PATH/install.sh" >/dev/null 2>&1
+printf 'legacy copy\n' > "$MOD_PATH/Backup/cluster.removed.20260101_120000"
+echo "20260101_120000 remove $A/cluster/cluster backup=$MOD_PATH/Backup/cluster.removed.20260101_120000" >> "$MOD_PATH/Backup/manifest.txt"
+cp "$MOD_PATH/Backup/manifest.txt" "$SCR/manifest.orig"
+mksh "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+nw=$(cd "$MOD_PATH/Backup" && grep -l 'legacy copy' cluster.removed.* 2>/dev/null | head -1)
+[[ ! -e "$MOD_PATH/Backup/cluster.removed.20260101_120000" && "$nw" == cluster.removed.rollback-* ]] && grep -q "^20260101_120000 remove $A/cluster/cluster backup=$MOD_PATH/Backup/$nw\$" "$MOD_PATH/Backup/manifest.txt" \
+  && echo "card: copy renamed, manifest follows    PASS" || { echo "card: copy renamed, manifest follows    FAIL ($nw)"; grep 20260101 "$MOD_PATH/Backup/manifest.txt" | sed 's/^/    | /'; }
+cmp -s "$SCR/manifest.orig" "$MOD_PATH/Backup/manifest.legacy.txt" && grep -q " migrate $MOD_PATH/Backup/cluster.removed.20260101_120000 renamed=" "$MOD_PATH/Backup/manifest.txt" \
+  && echo "card: manifest.legacy.txt + migrate line PASS" || echo "card: manifest.legacy.txt + migrate line FAIL"
+mksh "$MOD_PATH/install.sh" >/dev/null 2>&1; mksh "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+grep -q 'MIGRATE_NONE' "$(lastlog)" && cmp -s "$SCR/manifest.orig" "$MOD_PATH/Backup/manifest.legacy.txt" && echo "card: second run finds nothing, legacy kept PASS" || echo "card: second run FAIL"
 rm -rf /mnt/app

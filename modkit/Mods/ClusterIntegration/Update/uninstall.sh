@@ -78,7 +78,23 @@ if [[ $CI_SELFTEST -eq 1 ]]; then
     for name in ClusterIntegration_selftest.jar ClusterIntegration_StorageMountHandler_stub.jar AndroidAutoCluster_selftest.jar NaviCompass.jar AppDevelopment.jar; do
         print -r -- "$name" > "$JAR_DIR/$name" || exit 2
     done
+    # A card from an older uninstaller: timestamp-named copies and manifest lines.
+    print -r -- 'legacy copy' > "$BACKUP_DIR/cluster.removed.20260101_120000" || exit 2
+    print -r -- 'legacy wrapper' > "$BACKUP_DIR/gal.wrapper.removed.20260101_120001" || exit 2
+    print -r -- 'installer copy' > "$BACKUP_DIR/cluster_config.json.backup.20260101_115900" || exit 2
+    {
+        print -r -- "20260101_120000 remove $CLUSTER_DIR/cluster backup=/old/mount/Backup/cluster.removed.20260101_120000"
+        print -r -- "20260101_120001 restore $APPS_DIR/gal from=$APPS_DIR/gal.real"
+    } > "$MANIFEST" || exit 2
     ci_log "SELFTEST_SCOPE=$CI_RUN_DIR/sandbox-root synthetic_data=true"
+fi
+# Convert timestamp-named copies on the card to run ids (migrate.sh). Never
+# blocks the uninstall; --check only reports what is pending.
+if [[ -f "$MOD_PATH/migrate.sh" ]]; then
+    . "$MOD_PATH/migrate.sh"
+    if [[ $CI_CHECK -eq 1 ]]; then ci_migrate_card check; else ci_migrate_card apply; fi || ci_log 'MIGRATE_INCOMPLETE uninstall continues; the rest is converted next time'
+else
+    ci_log 'MIGRATE_SKIP migrate.sh missing on the card'
 fi
 # Same fallback as install.sh: early in boot (failsafe.sh) /mnt/app may not
 # be mounted yet. It must happen before the originals are chosen, or a
@@ -90,7 +106,14 @@ ORIGINAL=""
 choose_original() {
     typeset name=$1
     ORIGINAL=""
-    if [[ -f "$APPS_DIR/$name.real" ]]; then
+    if [[ -f "$APPS_DIR/$name" ]] && ! is_wrapper "$APPS_DIR/$name" &&
+       [[ "$(dd if="$APPS_DIR/$name" bs=1 skip=1 count=3 2>/dev/null)" == 'ELF' ]]; then
+        # Already the stock program (an earlier uninstall kept NAME.real, see
+        # install.sh migrate_leftover_real). A kept .real may be older than
+        # the program now on the unit, so it is never copied over it.
+        ci_log "RESTORE_SKIP name=$name already_a_program leftover_real=$([[ -f "$APPS_DIR/$name.real" ]] && print yes || print no)"
+        return 0
+    elif [[ -f "$APPS_DIR/$name.real" ]]; then
         ORIGINAL="$APPS_DIR/$name.real"
     elif is_wrapper "$APPS_DIR/$name"; then
         [[ -f "$BACKUP_DIR/$name.real" ]] || { fail "Cannot restore $name: .real and SD backup missing"; return 1; }
@@ -238,6 +261,12 @@ if [[ $CI_SELFTEST -eq 1 ]]; then
     same "$APPS_DIR/dio_manager.real" "$APPS_DIR/dio_manager" || exit 6
     [[ ! -e "$CLUSTER_DIR/cluster" && ! -e "$JAR_DIR/ClusterIntegration_selftest.jar" ]] || exit 6
     [[ -f "$JAR_DIR/NaviCompass.jar" && -f "$JAR_DIR/AppDevelopment.jar" ]] || exit 6
+    # migration: legacy names gone, run-id names present, installer copy kept,
+    # manifest reference followed the rename, original manifest kept
+    [[ ! -e "$BACKUP_DIR/cluster.removed.20260101_120000" && ! -e "$BACKUP_DIR/gal.wrapper.removed.20260101_120001" ]] || exit 6
+    [[ -f "$BACKUP_DIR/cluster_config.json.backup.20260101_115900" && -f "$BACKUP_DIR/manifest.legacy.txt" ]] || exit 6
+    ls "$BACKUP_DIR" | awk '/^cluster\.removed\.rollback-[0-9]+-[0-9]+$/ { c++ } /^gal\.wrapper\.removed\.rollback-[0-9]+-[0-9]+$/ { g++ } END { exit !(c >= 2 && g == 1) }' || exit 6
+    awk '/backup=\/old\/mount\/Backup\/cluster\.removed\.rollback-/ { f = 1 } /\.removed\.20260101_/ && !/^[^ ]+ migrate / { bad = 1 } END { exit !(f && !bad) }' "$MANIFEST" || exit 6
     CI_RESULT=SELFTEST_OK
 else
     CI_RESULT=ROLLBACK_OK
