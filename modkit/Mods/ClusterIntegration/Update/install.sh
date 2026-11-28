@@ -18,6 +18,23 @@
 #     diag.txt            hook logs only, no cluster service injected,
 #                         installed config set to turn-by-turn only
 #     enable_carplay.txt  install the CarPlay hook and full JAR on Audi
+#     enable_carplay_hook.txt  Audi: install the CarPlay hook (dio_manager
+#                         wrapper + dio_cluster.so) but keep the Audi JAR; the
+#                         CarPlay cluster integration is started from
+#                         AndroidAuto2Subsystem, the stock CarPlayDSIManager
+#                         keeps running CarPlay
+#     enable_carplay_altscreen.txt  Audi: CarPlay map video in the cockpit
+#                         (the iPhone's instrument-cluster stream, "altScreen"):
+#                         installs altscreen.so, preloaded into dio_manager
+#                         instead of dio_cluster.so, and altscreen_pf.sh, which
+#                         the Persist script starts to open TCP 6031 in Audi's
+#                         packet filter; sets mirror.mode "fill capture=h264".
+#                         Built for libairplay 320.17.1 (MH2p_ER_AUG35_P2711);
+#                         on any other build the hook passes everything through
+#     altscreen_conf.txt  with enable_carplay_altscreen.txt: key=value lines
+#                         for the CarPlay cockpit map (view areas per cockpit
+#                         layout, physical size, zoom), installed as
+#                         altscreen.conf; an empty file removes it again
 #     config_overrides.txt  key=value lines applied to the installed
 #                         cluster_config.json "config" block (e.g. forceRHD=true)
 #     no_stub.txt         Audi: do not install the StorageMountHandler stand-in
@@ -25,6 +42,26 @@
 #                         Auto hook by the gal wrapper (insets, live logging)
 #     daemon_log.txt      start the cluster daemon with verbose=2
 #                         (cluster_daemon.log on USB or /tmp)
+#     cockpit_size.txt    WIDTHxHEIGHT of the cockpit display (e.g. 1920x722)
+#                         for cars where the daemon picks the wrong display
+#     carplay_turns.txt   trial, with enable_carplay_altscreen.txt: load the
+#                         turn-by-turn hook next to the map hook (wireless
+#                         CarPlay), so CarPlay turn data reaches the JAR
+#     hud_arrows.txt      trial: the phone's next turn on the head-up display
+#                         (hud-feed.log in the ModKit log folder says what the
+#                         car answered); "2" in the file adds side streets.
+#                         On Audi P2711 and P2873 it installs the navigation
+#                         hook as well (the arrow needs it), without the box
+#                         in the cockpit unless nav_box.txt is there too
+#     nav_box.txt         trial, Audi P2711 and P2873: the phone's next turn in
+#                         Audi's own cockpit box (hook in the navigation
+#                         process, see navhook/navhook.sh)
+#     nav_box_tabs.txt    trial, with nav_box.txt: no box while the cockpit
+#                         shows the phone's map (CarPlay draws its own turn
+#                         there), the box in the other tabs
+#     nav_flag.txt        trial, with nav_box.txt or hud_arrows.txt on Audi
+#                         P2711 and P2873: Audi's picture with the flag in
+#                         place of the arrow for the last 200 m
 #     uninstall.txt       ModKit convention: run uninstall.sh instead
 # - Copies JAR, cluster, gal_cluster.so, dio_cluster.so to their target dirs.
 # - On Audi also installs Update/audi/ClusterIntegration_StorageMountHandler_
@@ -137,6 +174,31 @@ files_same() {
     same_content_with "$FILE_CMP" "$1" "$2"
     case $? in 0) return 0 ;; 1) return 1 ;; *) return 2 ;; esac
 }
+# text_same A B: do two small text files hold the same lines? Shell built-ins
+# only. For the files this script stages itself (gal_env, altscreen.conf):
+# they are new on every run, so the time rule of files_identical cannot be
+# used, and on a unit with only the wc fingerprint files_same takes a
+# same-length edit (360 -> 390) for no change. Seen on an A6: a changed view
+# area height was reported as "skip identical" and never reached the unit.
+text_same() {
+    typeset la lb ra rb
+    [[ -f "$1" && -f "$2" ]] || return 1
+    exec 5<"$1" 6<"$2"
+    while :; do
+        la=""; lb=""
+        IFS= read -r la <&5; ra=$?
+        IFS= read -r lb <&6; rb=$?
+        if [[ $ra -ne 0 || $rb -ne 0 ]]; then
+            exec 5<&- 6<&-
+            [[ $ra -ne 0 && $rb -ne 0 && "$la" == "$lb" ]] && return 0
+            return 1
+        fi
+        if [[ "$la" != "$lb" ]]; then
+            exec 5<&- 6<&-
+            return 1
+        fi
+    done
+}
 # files_identical SRC DST: is the unit's copy current? files_same plus,
 # with only the wc fingerprint (counts, not a checksum: a same-length edit
 # such as 2000 -> 3000 keeps it), the same modification time. Every install
@@ -153,7 +215,15 @@ files_identical() {
 
 # ex: MH2p_US_PO416_P2870 (Porsche), MH2p_ER_AUG35_P2873 (Audi e-tron),
 #     MH2p_ER_AU_P2873 (Audi units without a TYPE code, e.g. Q3/A1)
-export RELEASE_VERSION=`/mnt/app/armle/usr/bin/pc b:46924065:401 | cut -c 61- | sed ':a;N;$!ba;s/\n//g' | sed -e 's/\.//g' | sed -e 's/ //g'`
+# The ModKit exports RELEASE_VERSION (same pc call) before running this
+# script; use it when present. Run by hand over SSH, pc needs the HMI's
+# library path and working directory and aborts without them, so a value
+# set by the caller (export RELEASE_VERSION=MH2p_...) is taken as is.
+if [[ -z "${RELEASE_VERSION:-}" ]]; then
+    export RELEASE_VERSION=`/mnt/app/armle/usr/bin/pc b:46924065:401 2>/dev/null | cut -c 61- | sed ':a;N;$!ba;s/\n//g' | sed -e 's/\.//g' | sed -e 's/ //g'`
+else
+    export RELEASE_VERSION
+fi
 # AS, CN, ER, US, ...
 export REGION="$(echo $RELEASE_VERSION | cut -d'_' -f2)"
 # VW, AU, PO, LB, ...
@@ -209,11 +279,18 @@ case "$OEM" in
         else
             print "$brand firmware $RELEASE_VERSION OK, installing..."
         fi
-        if [[ "$OEM" == "AU" ]]; then
+        if [[ "$OEM" == "AU" && "$SOFTWARE_VERSION" == 2711 && -e "$MOD_ROOT/enable_carplay_altscreen.txt" ]]; then
+            # The CarPlay cockpit map (altScreen) was built and tested on
+            # P2711 (A6 C8, EU and US units); the Porsche-window warning below
+            # is about the Android Auto hooks and only confused its users.
+            print "Audi P2711 with the CarPlay cockpit map: the build it was made and tested on (A6 C8, EU and US). Still a beta."
+        elif [[ "$OEM" == "AU" ]]; then
             print "Audi support is EXPERIMENTAL: the JAR and native hooks were built against Porsche PCM5."
             if [[ "$SOFTWARE_VERSION" != 28?? ]]; then
                 print "WARNING: Audi build $SOFTWARE_VERSION is outside the 28xx window the hooks were built against (P2873 is the closest known match). Run the diagnostic pass first."
             fi
+        fi
+        if [[ "$OEM" == "AU" ]]; then
             print "If Android Auto or CarPlay stop working: put uninstall.txt in Mods/ClusterIntegration/ and re-run the ModKit."
         fi
         ;;
@@ -247,12 +324,20 @@ if [[ ! -f "$APPS_DIR/gal" && ! -f "$APPS_DIR/gal.real" ]]; then
     print "WARN: $APPS_DIR/gal not found. Android Auto cluster video hook cannot be installed on this unit; BAP turn-by-turn (JAR) will still be installed."
 fi
 
-# CarPlay is opt-in on Audi (enable_carplay.txt). Without it the Android-
-# Auto-only JAR from aa_only/ is required; refuse to fall back to the full
-# JAR, which would shadow Audi's CarPlay DSI manager.
+# CarPlay on Audi: two independent opt-ins. enable_carplay.txt installs the
+# full JAR (shadows Audi's CarPlayDSIManager with the Porsche copy; known not
+# to link on P2873) and the dio_manager hook. enable_carplay_hook.txt installs
+# only the hook and keeps the Audi JAR from aa_only/, whose
+# AndroidAuto2Subsystem starts the CarPlay cluster integration itself.
+# Without either marker the Audi JAR is required; refuse to fall back to the
+# full JAR.
 CARPLAY_HOOK=1
-[[ "$OEM" == "AU" && ! -e "$MOD_ROOT/enable_carplay.txt" ]] && CARPLAY_HOOK=0
-if [[ $CARPLAY_HOOK -eq 0 ]]; then
+FULL_JAR=1
+if [[ "$OEM" == "AU" ]]; then
+    [[ -e "$MOD_ROOT/enable_carplay.txt" ]] || FULL_JAR=0
+    [[ -e "$MOD_ROOT/enable_carplay.txt" || -e "$MOD_ROOT/enable_carplay_hook.txt" ]] || CARPLAY_HOOK=0
+fi
+if [[ $FULL_JAR -eq 0 ]]; then
     AA_JAR="$(ls -1t "$MOD_PATH"/aa_only/ClusterIntegration_*_aa.jar 2>/dev/null | head -1)"
     if [[ -z "$AA_JAR" || ! -f "$AA_JAR" ]]; then
         print -u2 "ERROR: $MOD_PATH/aa_only/ClusterIntegration_*_aa.jar not found. Aborting before any change."
@@ -260,6 +345,33 @@ if [[ $CARPLAY_HOOK -eq 0 ]]; then
         print -u2 "       package is used with only the scripts copied over it. Extract the Audi zip to an empty card (or copy the whole"
         print -u2 "       modkit/Mods/ClusterIntegration folder), or create Mods/ClusterIntegration/enable_carplay.txt to install the full JAR instead."
         exit 4
+    fi
+    # The Audi JAR shows the video on displayable 62 (its DisplayManagerMIB2High
+    # adds cluster contexts with 62 in place of the map's 33); the daemon built
+    # for it posts there. The release daemon posts on 33 and would stay hidden.
+    if [[ ! -f "$MOD_PATH/aa_only/cluster" ]]; then
+        print -u2 "ERROR: $MOD_PATH/aa_only/cluster not found. Aborting before any change."
+        print -u2 "       The Audi JAR needs the cluster daemon built next to it (modkit/build_sd_package.sh puts it into aa_only/);"
+        print -u2 "       extract the whole Audi zip to an empty card."
+        exit 4
+    fi
+fi
+
+# CarPlay map video in the cockpit on Audi (enable_carplay_altscreen.txt).
+# Needs the Audi JAR (KombiMapGuard switches the cockpit to the video and back)
+# and the dio_manager wrapper, which preloads altscreen.so when it is installed.
+ALTSCREEN=0
+ALT_SRC="$MOD_PATH/altscreen"
+if [[ "$OEM" == "AU" && -e "$MOD_ROOT/enable_carplay_altscreen.txt" ]]; then
+    if [[ $FULL_JAR -eq 1 ]]; then
+        print "WARN: enable_carplay_altscreen.txt needs the Audi JAR and is ignored while enable_carplay.txt is present."
+    elif [[ ! -f "$ALT_SRC/altscreen.so" || ! -f "$ALT_SRC/altscreen_pf.sh" ]]; then
+        print -u2 "ERROR: $ALT_SRC/altscreen.so or altscreen_pf.sh not found. Aborting before any change."
+        print -u2 "       Extract the whole Audi zip to an empty card, or delete enable_carplay_altscreen.txt."
+        exit 4
+    else
+        ALTSCREEN=1
+        CARPLAY_HOOK=1
     fi
 fi
 
@@ -577,15 +689,21 @@ swap_binary_for_wrapper() {
     print "install wrapper:   $dst_active"
 }
 
-# Java classes: on Audi without enable_carplay.txt install the Android-Auto-
-# only JAR (Update/aa_only/*_aa.jar, built by modkit/build_sd_package.sh,
-# presence checked in the preflight). It lacks the CarPlay classes, so the
+# Java classes: on Audi without enable_carplay.txt install the Audi JAR
+# (Update/aa_only/*_aa.jar, built by modkit/build_sd_package.sh, presence
+# checked in the preflight). It lacks the CarPlay DSI manager classes, so the
 # stock CarPlayDSIManager stays in charge of CarPlay and only
-# AndroidAuto2Subsystem is shadowed. The full JAR is used on Porsche and on
-# Audi with enable_carplay.txt.
-if [[ $CARPLAY_HOOK -eq 0 ]]; then
+# AndroidAuto2Subsystem is shadowed; that class also starts the CarPlay
+# cluster integration (turn-by-turn over BAP, fed by the dio_manager hook
+# when enable_carplay_hook.txt is set). The full JAR is used on Porsche and
+# on Audi with enable_carplay.txt.
+if [[ $FULL_JAR -eq 0 ]]; then
     NEW_JAR="$AA_JAR"
-    print "java classes:      Android Auto only (${NEW_JAR##*/}; CarPlay classes not installed)"
+    if [[ $CARPLAY_HOOK -eq 1 ]]; then
+        print "java classes:      Audi JAR (${NEW_JAR##*/}; CarPlay cluster integration started from AndroidAuto2Subsystem, stock CarPlayDSIManager kept)"
+    else
+        print "java classes:      Audi JAR (${NEW_JAR##*/}; CarPlay DSI manager not shadowed)"
+    fi
 else
     print "java classes:      full JAR (${NEW_JAR##*/})"
 fi
@@ -611,7 +729,15 @@ elif [[ $INSTALL_STUB -eq 0 && -f "$STUB_DST" ]]; then
         print -u2 "ERROR: could not back up $STUB_DST to $bk; stand-in left in place"
     fi
 fi
-install_file "$MOD_PATH/cluster"         "$CLUSTER_DIR/cluster"
+# Cluster daemon: with the Audi JAR the build next to it, which posts the
+# video on displayable 62 (checked in the preflight); else the release daemon.
+if [[ $FULL_JAR -eq 0 ]]; then
+    CLUSTER_SRC="$MOD_PATH/aa_only/cluster"
+    print "cluster daemon:    aa_only/cluster (video on displayable 62, for the Audi JAR)"
+else
+    CLUSTER_SRC="$MOD_PATH/cluster"
+fi
+install_file "$CLUSTER_SRC"              "$CLUSTER_DIR/cluster"
 install_file "$MOD_PATH/gal_cluster.so"  "$CLUSTER_DIR/gal_cluster.so"
 install_file "$MOD_PATH/dio_cluster.so"  "$CLUSTER_DIR/dio_cluster.so"
 
@@ -685,6 +811,89 @@ apply_override() {
     return 1
 }
 
+# CarPlay map video in the cockpit (enable_carplay_altscreen.txt, checked in
+# the preflight). The hook goes next to the daemon, the dio_manager wrapper
+# preloads it whenever it is there, and the Persist script starts the packet
+# filter script at every boot. With mirror.mode "fill capture=h264" the daemon
+# decodes the hook's H.264 stream when CarPlay starts instead of mirroring the
+# MMI screen. Without the marker, files left by an earlier run are removed, so
+# the wrapper falls back to dio_cluster.so.
+if [[ $ALTSCREEN -eq 1 ]]; then
+    install_file "$ALT_SRC/altscreen.so"    "$CLUSTER_DIR/altscreen.so"
+    install_file "$ALT_SRC/altscreen_pf.sh" "$CLUSTER_DIR/altscreen_pf.sh"
+    chmod 755 "$CLUSTER_DIR/altscreen.so" "$CLUSTER_DIR/altscreen_pf.sh" 2>/dev/null
+    if apply_override mirror.mode '"fill capture=h264"'; then
+        note "override $CLUSTER_DIR/cluster_config.json mirror.mode=\"fill capture=h264\" (altscreen)"
+        print "carplay altscreen: ON (altscreen.so in dio_manager, TCP 6031 opened at boot, mirror.mode \"fill capture=h264\")"
+    else
+        print "carplay altscreen: WARN could not set mirror.mode in cluster_config.json; the JAR sets it before every start anyway"
+    fi
+    [[ -f "$CLUSTER_DIR/altscreen_off" ]] && print "carplay altscreen: WARN $CLUSTER_DIR/altscreen_off exists, the hook stays passive until it is deleted"
+    # Per-car tuning of the CarPlay cockpit map without a shell on the unit:
+    # Mods/ClusterIntegration/altscreen_conf.txt holds key=value lines for the
+    # hook (see altscreen_conf.example.txt); the valid ones become
+    # $CLUSTER_DIR/altscreen.conf, which the hook reads at every connection.
+    # A file without a valid line removes an installed altscreen.conf, so the
+    # hook's defaults apply again. Without the file nothing is touched: an
+    # altscreen.conf made by hand on the unit stays.
+    ALT_CONF_SRC="$MOD_ROOT/altscreen_conf.txt"
+    ALT_CONF_DST="$CLUSTER_DIR/altscreen.conf"
+    ALT_CONF_STAGE="/tmp/cluster_altscreen_conf.$$"
+    rm -f "$ALT_CONF_STAGE"
+    if [[ -f "$ALT_CONF_SRC" ]]; then
+        awk '{ sub(/\r$/, ""); sub(/[ \t]*#.*$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
+             /^(phys|large|small|sport_large|sport_small|zoom_invert|zoom_restore|zoom_per_view|zoom_max|zoom_step_ms|speedlimit|eta|turncard|keyframe_ms)=[0-9]+(,[0-9]+)*$/ { print; next }
+             /./ { bad++ }
+             END { exit (bad > 0 ? 1 : 0) }' "$ALT_CONF_SRC" > "$ALT_CONF_STAGE" 2>/dev/null
+        [[ $? -ne 0 ]] && print "altscreen conf:    WARN altscreen_conf.txt has lines that are not key=numbers with a known key; they are ignored"
+        if [[ -s "$ALT_CONF_STAGE" ]]; then
+            # the staged file is new every run, so compare by content, not time
+            text_same "$ALT_CONF_STAGE" "$ALT_CONF_DST"
+            if [[ $? -eq 0 ]]; then
+                print "skip identical:    $ALT_CONF_DST"
+            else
+                install_file "$ALT_CONF_STAGE" "$ALT_CONF_DST" && chmod 644 "$ALT_CONF_DST" 2>/dev/null
+            fi
+            awk '{ printf "altscreen conf:    %s\n", $0 }' "$ALT_CONF_DST"
+        elif [[ -f "$ALT_CONF_DST" ]]; then
+            bk="$BACKUP_DIR/altscreen.conf.backup.$(ts)"
+            cp -p "$ALT_CONF_DST" "$bk" && rm -f "$ALT_CONF_DST" && print "altscreen conf:    altscreen_conf.txt has no setting, removed $ALT_CONF_DST -> $bk" && note "remove $ALT_CONF_DST backup=$bk"
+        else
+            print "altscreen conf:    altscreen_conf.txt has no setting, the hook uses its defaults"
+        fi
+    elif [[ -f "$ALT_CONF_DST" ]]; then
+        awk '{ printf "altscreen conf:    %s (installed file, kept)\n", $0 }' "$ALT_CONF_DST"
+    fi
+    rm -f "$ALT_CONF_STAGE"
+else
+    typeset af
+    for af in altscreen.so altscreen_pf.sh; do
+        if [[ -f "$CLUSTER_DIR/$af" ]]; then
+            bk="$BACKUP_DIR/$af.backup.$(ts)"
+            cp -p "$CLUSTER_DIR/$af" "$bk" && rm -f "$CLUSTER_DIR/$af" && print "remove altscreen:  $CLUSTER_DIR/$af -> $bk" && note "remove $CLUSTER_DIR/$af backup=$bk"
+        fi
+    done
+    [[ "$OEM" == "AU" ]] && print "carplay altscreen: OFF (create Mods/ClusterIntegration/enable_carplay_altscreen.txt for the CarPlay map video in the cockpit)"
+fi
+
+# Audi defaults for the Android Auto map video. The cluster entry built into
+# gal_cluster.so (modkit/template/template.txt) lays the phone's UI out for a
+# 1920x1080 frame of which the cockpit shows the centre rows, so the daemon
+# has to fill and the hook has to ask the phone for 1080 (gal env below).
+# With the shipped 720 / letter the map is a band with black bars and a hard
+# right edge (seen on an A6 C8; an e-tron owner had set these by hand).
+# config_overrides.txt is applied after this and wins.
+if [[ "$OEM" == "AU" ]]; then
+    for kv in 'gal_h264.codecRes=1080' 'gal_h264.mode="fill"' 'gal_h264.panY=0.0'; do
+        if apply_override "${kv%%=*}" "${kv#*=}"; then
+            print "audi default:      ${kv%%=*} = ${kv#*=}"
+            note "override $CLUSTER_DIR/cluster_config.json $kv (audi default)"
+        else
+            print "audi default:      WARN could not set ${kv%%=*} in cluster_config.json"
+        fi
+    done
+fi
+
 # Per-car config overrides. Mods/ClusterIntegration/config_overrides.txt on
 # the SD card holds "key=value" lines (value written as JSON: true, false,
 # a number, or "a string"; '#' starts a comment). Each key is applied with
@@ -731,30 +940,41 @@ fi
 # on the SD card holds GAL_CLUSTER_*=value lines (insets in codec-frame
 # pixels, GAL_CLUSTER_LOG=1 for live logging, ...); the installer copies the
 # valid lines to $CLUSTER_DIR/gal_env and the gal wrapper exports them before
-# starting gal.real. Without the file an installed gal_env is removed.
+# starting gal.real. On Audi GAL_CLUSTER_RES=1080 is added unless the file
+# sets GAL_CLUSTER_RES itself (it goes with the gal_h264 defaults above).
+# With nothing to install an installed gal_env is removed.
 GAL_ENV_SRC="$MOD_ROOT/gal_env.txt"
 GAL_ENV_DST="$CLUSTER_DIR/gal_env"
+GAL_ENV_STAGE="/tmp/cluster_gal_env.$$"
+rm -f "$GAL_ENV_STAGE"
 if [[ -f "$GAL_ENV_SRC" ]]; then
     awk '{ sub(/\r$/, ""); sub(/[ \t]*#.*$/, ""); gsub(/^[ \t]+|[ \t]+$/, "") }
          /^GAL_CLUSTER_[A-Z0-9_]+=[A-Za-z0-9_.:\/-]*$/ { print; n++ }
-         END { exit (n > 0 ? 0 : 1) }' "$GAL_ENV_SRC" > "/tmp/cluster_gal_env.$$" 2>/dev/null
-    if [[ -s "/tmp/cluster_gal_env.$$" ]]; then
-        # the staged file is new every run, so compare by content, not time
-        files_same "/tmp/cluster_gal_env.$$" "$GAL_ENV_DST"
-        if [[ $? -eq 0 ]]; then
-            print "skip identical:    $GAL_ENV_DST"
-        else
-            install_file "/tmp/cluster_gal_env.$$" "$GAL_ENV_DST" && chmod 644 "$GAL_ENV_DST" 2>/dev/null
-        fi
-        awk '{ printf "gal env:           %s\n", $0 }' "$GAL_ENV_DST"
-    else
-        print "gal env:           WARN gal_env.txt has no valid GAL_CLUSTER_NAME=value line, ignored"
+         END { exit (n > 0 ? 0 : 1) }' "$GAL_ENV_SRC" > "$GAL_ENV_STAGE" 2>/dev/null
+    [[ -s "$GAL_ENV_STAGE" ]] || print "gal env:           WARN gal_env.txt has no valid GAL_CLUSTER_NAME=value line, ignored"
+fi
+if [[ "$OEM" == "AU" ]]; then
+    galres=0
+    [[ -s "$GAL_ENV_STAGE" ]] && awk '/^GAL_CLUSTER_RES=/ { f = 1 } END { exit (f ? 0 : 1) }' "$GAL_ENV_STAGE" && galres=1
+    if [[ $galres -eq 0 ]]; then
+        print "GAL_CLUSTER_RES=1080" >> "$GAL_ENV_STAGE"
+        print "audi default:      GAL_CLUSTER_RES=1080 (gal env)"
     fi
-    rm -f "/tmp/cluster_gal_env.$$"
+fi
+if [[ -s "$GAL_ENV_STAGE" ]]; then
+    # the staged file is new every run, so compare by content, not time
+    text_same "$GAL_ENV_STAGE" "$GAL_ENV_DST"
+    if [[ $? -eq 0 ]]; then
+        print "skip identical:    $GAL_ENV_DST"
+    else
+        install_file "$GAL_ENV_STAGE" "$GAL_ENV_DST" && chmod 644 "$GAL_ENV_DST" 2>/dev/null
+    fi
+    awk '{ printf "gal env:           %s\n", $0 }' "$GAL_ENV_DST"
 elif [[ -f "$GAL_ENV_DST" ]]; then
     bk="$BACKUP_DIR/gal_env.backup.$(ts)"
     cp -p "$GAL_ENV_DST" "$bk" && rm -f "$GAL_ENV_DST" && print "remove gal env:    $GAL_ENV_DST -> $bk" && note "remove $GAL_ENV_DST backup=$bk"
 fi
+rm -f "$GAL_ENV_STAGE"
 
 # Daemon log. Mods/ClusterIntegration/daemon_log.txt on the card installs the
 # marker $CLUSTER_DIR/daemon_verbose; the Persist script and the gal wrapper
@@ -772,6 +992,230 @@ elif [[ -f "$DAEMON_LOG_DST" ]]; then
     rm -f "$DAEMON_LOG_DST" && print "daemon log:        OFF (removed $DAEMON_LOG_DST)" && note "remove $DAEMON_LOG_DST"
 else
     print "daemon log:        OFF (create Mods/ClusterIntegration/daemon_log.txt to turn it on)"
+fi
+
+# Cockpit size. The cluster daemon finds the size of the cockpit display by
+# itself, and on some cars it takes the MMI screen instead (Audi Q3 with the
+# Virtual Cockpit Plus: 1540x720 instead of 1920x722, so the picture ends at
+# 1540 and the rest of the cockpit stays black). Mods/ClusterIntegration/
+# cockpit_size.txt on the card holds WIDTHxHEIGHT (e.g. 1920x722); the
+# installer writes it to $CLUSTER_DIR/daemon_size as "xres=W yres=H", and the
+# Persist script and the gal wrapper start the daemon with that, which hands
+# it to every picture process ("display size: WxH (from args, auto-detect
+# skipped)" in cluster_daemon.log). Without a valid file an installed
+# daemon_size is removed and the daemon detects the size again.
+SIZE_SRC="$MOD_ROOT/cockpit_size.txt"
+SIZE_DST="$CLUSTER_DIR/daemon_size"
+SIZE_STAGE="/tmp/cluster_size.$$"
+rm -f "$SIZE_STAGE"
+if [[ -f "$SIZE_SRC" ]]; then
+    awk '{ sub(/\r$/, ""); sub(/[ \t]*#.*$/, ""); gsub(/[ \t]/, "") }
+         /^[0-9]+[xX][0-9]+$/ && !n {
+             split(tolower($0), a, "x"); w = a[1] + 0; h = a[2] + 0
+             if (w >= 64 && w <= 4096 && h >= 64 && h <= 4096) { printf "xres=%d yres=%d\n", w, h; n = 1 }
+         }
+         END { exit (n ? 0 : 1) }' "$SIZE_SRC" > "$SIZE_STAGE" 2>/dev/null
+    [[ -s "$SIZE_STAGE" ]] || print "cockpit size:      WARN cockpit_size.txt has no line like 1920x722 (64 to 4096 each), ignored"
+fi
+if [[ -s "$SIZE_STAGE" ]]; then
+    # the staged file is new every run, so compare by content, not time
+    text_same "$SIZE_STAGE" "$SIZE_DST"
+    if [[ $? -eq 0 ]]; then
+        print "skip identical:    $SIZE_DST"
+    else
+        install_file "$SIZE_STAGE" "$SIZE_DST" && chmod 644 "$SIZE_DST" 2>/dev/null
+    fi
+    awk '{ printf "cockpit size:      %s (cockpit_size.txt; the daemon skips its own detection)\n", $0 }' "$SIZE_DST"
+elif [[ -f "$SIZE_DST" ]]; then
+    rm -f "$SIZE_DST" && print "cockpit size:      detected by the daemon (removed $SIZE_DST)" && note "remove $SIZE_DST"
+else
+    print "cockpit size:      detected by the daemon (cockpit_size.txt with a line like 1920x722 sets it)"
+fi
+rm -f "$SIZE_STAGE"
+
+# Head-up display trial. Mods/ClusterIntegration/hud_arrows.txt on the card
+# installs $CLUSTER_DIR/hud_feed; the Audi JAR's nav/HudTurnFeed then hands
+# the phone's next turn (Android Auto, or CarPlay with the turn-by-turn hook)
+# to the navigation's head-up display handler as well and writes hud-feed.log
+# to the ModKit log folder. The file holds the level: 1 = arrow, distance and
+# road, 2 = side streets too (a "2" as the first character of hud_arrows.txt).
+# The JAR looks for the file when the MMI starts. Without hud_arrows.txt an
+# installed hud_feed is removed and the JAR does nothing of this.
+HUD_SRC="$MOD_ROOT/hud_arrows.txt"
+HUD_DST="$CLUSTER_DIR/hud_feed"
+HUD_STAGE="/tmp/cluster_hud.$$"
+rm -f "$HUD_STAGE"
+if [[ -f "$HUD_SRC" ]]; then
+    HUD_LEVEL=1
+    read HUD_FIRST < "$HUD_SRC"
+    case "$HUD_FIRST" in 2*) HUD_LEVEL=2 ;; esac
+    print "$HUD_LEVEL" > "$HUD_STAGE"
+    text_same "$HUD_STAGE" "$HUD_DST"
+    if [[ $? -eq 0 ]]; then
+        print "skip identical:    $HUD_DST"
+    else
+        install_file "$HUD_STAGE" "$HUD_DST" && chmod 644 "$HUD_DST" 2>/dev/null
+    fi
+    print "hud arrows:        ON, level $HUD_LEVEL (trial; hud-feed.log in the ModKit log folder, active after the next MMI start)"
+elif [[ -f "$HUD_DST" ]]; then
+    rm -f "$HUD_DST" && print "hud arrows:        OFF (removed $HUD_DST)" && note "remove $HUD_DST"
+else
+    print "hud arrows:        OFF (trial; create Mods/ClusterIntegration/hud_arrows.txt to turn it on)"
+fi
+rm -f "$HUD_STAGE"
+
+# CarPlay turn data next to the cockpit map, trial. With the map hook
+# installed the dio_manager wrapper preloads only altscreen.so, so the
+# iPhone's route guidance never reaches the JAR. Mods/ClusterIntegration/
+# carplay_turns.txt installs the marker $CLUSTER_DIR/carplay_turns, and the
+# wrapper then preloads dio_cluster.so as well (the hooks take over different
+# functions). Only with enable_carplay_altscreen.txt: without the map hook
+# the wrapper loads dio_cluster.so alone anyway.
+TURNS_SRC="$MOD_ROOT/carplay_turns.txt"
+TURNS_DST="$CLUSTER_DIR/carplay_turns"
+if [[ -f "$TURNS_SRC" && $ALTSCREEN -eq 1 ]]; then
+    if [[ ! -f "$TURNS_DST" ]]; then
+        : > "$TURNS_DST" && note "add $TURNS_DST"
+    fi
+    print "carplay turns:     ON (trial; dio_cluster.so is loaded next to altscreen.so, wireless CarPlay, active after the next MMI start)"
+else
+    [[ -f "$TURNS_DST" ]] && rm -f "$TURNS_DST" && print "carplay turns:     removed $TURNS_DST" && note "remove $TURNS_DST"
+    if [[ -f "$TURNS_SRC" ]]; then
+        print "carplay turns:     ignored (carplay_turns.txt needs enable_carplay_altscreen.txt)"
+    else
+        print "carplay turns:     OFF (trial; with the CarPlay map, create Mods/ClusterIntegration/carplay_turns.txt for turn data)"
+    fi
+fi
+
+# The phone's next turn in Audi's own cockpit box (the picture next to the
+# right dial) and on the head-up display, trial, Audi software P2711 and P2873
+# (the two builds of the navigation program the hook knows; P2873 was read from
+# a dump on 2026-11-27 and has not run on a car yet).
+# Mods/ClusterIntegration/nav_box.txt installs the navigation hook (dog.so and
+# one more dependency in the navigation's libwatchdog.so, see
+# navhook/navhook.sh) and the three switches the Audi JAR's nav/HudTurnFeed and
+# the hook read: komo_feed (the phone's turn goes to the navigation's
+# renderer), komo_show (the box is shown without an Audi route) and komo_hook
+# (the hook is armed). With CarPlay the turn data needs carplay_turns.txt as
+# well. Without nav_box.txt and hud_arrows.txt, or where the hook cannot be
+# installed, all of it is taken out again.
+NAVBOX_SRC="$MOD_ROOT/nav_box.txt"
+# The arrow on the head-up display (hud_arrows.txt above) comes from the same
+# renderer and needs the hook as well, but not the box: with hud_arrows.txt
+# alone the hook and komo_hook are installed and the two box switches are not.
+# The JAR then asks for the scene in the head-up display's view only.
+if [[ -f "$MOD_PATH/navhook/navhook.sh" ]]; then
+    . "$MOD_PATH/navhook/navhook.sh"
+    NAVBOX_ON=0
+    NAVHOOK_ON=0
+    NAVBOX_FW=0
+    [[ "$OEM" == "AU" && ( "$SOFTWARE_VERSION" == 2711 || "$SOFTWARE_VERSION" == 2873 ) ]] && NAVBOX_FW=1
+    if [[ ( -f "$NAVBOX_SRC" || -f "$HUD_SRC" ) && $NAVBOX_FW -eq 1 ]]; then
+        navhook_install && NAVHOOK_ON=1
+    fi
+    [[ $NAVHOOK_ON -eq 1 && -f "$NAVBOX_SRC" ]] && NAVBOX_ON=1
+    if [[ $NAVHOOK_ON -eq 1 ]]; then
+        if [[ ! -f "$CLUSTER_DIR/komo_hook" ]]; then
+            : > "$CLUSTER_DIR/komo_hook" && note "add $CLUSTER_DIR/komo_hook"
+        fi
+        rm -f "$NAVHOOK_FAILS" 2>/dev/null
+    else
+        [[ -f "$CLUSTER_DIR/komo_hook" ]] && rm -f "$CLUSTER_DIR/komo_hook" && print "nav box:           removed $CLUSTER_DIR/komo_hook" && note "remove $CLUSTER_DIR/komo_hook"
+        navhook_remove
+    fi
+    if [[ $NAVBOX_ON -eq 1 ]]; then
+        for NAVBOX_SW in komo_feed komo_show; do
+            if [[ ! -f "$CLUSTER_DIR/$NAVBOX_SW" ]]; then
+                : > "$CLUSTER_DIR/$NAVBOX_SW" && note "add $CLUSTER_DIR/$NAVBOX_SW"
+            fi
+        done
+        print "nav box:           ON (trial; the phone's turn in Audi's cockpit box, active after the next MMI start; komo_hook.log in the ModKit log folder)"
+    else
+        for NAVBOX_SW in komo_feed komo_show; do
+            [[ -f "$CLUSTER_DIR/$NAVBOX_SW" ]] && rm -f "$CLUSTER_DIR/$NAVBOX_SW" && print "nav box:           removed $CLUSTER_DIR/$NAVBOX_SW" && note "remove $CLUSTER_DIR/$NAVBOX_SW"
+        done
+        if [[ ! -f "$NAVBOX_SRC" ]]; then
+            print "nav box:           OFF (trial, Audi P2711 and P2873; create Mods/ClusterIntegration/nav_box.txt for the phone's turn in Audi's cockpit box)"
+        elif [[ $NAVBOX_FW -eq 0 ]]; then
+            print "nav box:           ignored (nav_box.txt works on Audi software P2711 and P2873 only, this is oem=$OEM sw=$SOFTWARE_VERSION)"
+        fi
+    fi
+    # Two more switches, which the JAR looks at while it runs. komo_tab: the box
+    # is taken away while the cockpit shows the phone's map and comes back in
+    # the other tabs (nav_box_tabs.txt, needs the box). komo_dest: the
+    # destination scene, Audi's picture with the flag, once the phone's next
+    # manoeuvre is the arrival and 200 m away or nearer (nav_flag.txt, needs
+    # the hook, so the box or the head-up display's arrow). A switch that is
+    # there is left as it is: its content may be a setting made by hand.
+    NAVTAB_SRC="$MOD_ROOT/nav_box_tabs.txt"
+    NAVFLAG_SRC="$MOD_ROOT/nav_flag.txt"
+    if [[ -f "$NAVTAB_SRC" && $NAVBOX_ON -eq 1 ]]; then
+        if [[ ! -f "$CLUSTER_DIR/komo_tab" ]]; then
+            : > "$CLUSTER_DIR/komo_tab" && note "add $CLUSTER_DIR/komo_tab"
+        fi
+        print "nav box tabs:      ON (trial; no box while the cockpit shows the phone's map, the box in the other tabs)"
+    else
+        [[ -f "$CLUSTER_DIR/komo_tab" ]] && rm -f "$CLUSTER_DIR/komo_tab" && print "nav box tabs:      removed $CLUSTER_DIR/komo_tab" && note "remove $CLUSTER_DIR/komo_tab"
+        if [[ -f "$NAVTAB_SRC" ]]; then
+            print "nav box tabs:      ignored (nav_box_tabs.txt needs the box in the cockpit, see the nav box line above)"
+        elif [[ $NAVBOX_ON -eq 1 ]]; then
+            print "nav box tabs:      OFF (trial; create Mods/ClusterIntegration/nav_box_tabs.txt and the box makes way for the phone's map)"
+        fi
+    fi
+    if [[ -f "$NAVFLAG_SRC" && $NAVHOOK_ON -eq 1 ]]; then
+        if [[ ! -f "$CLUSTER_DIR/komo_dest" ]]; then
+            : > "$CLUSTER_DIR/komo_dest" && note "add $CLUSTER_DIR/komo_dest"
+        fi
+        print "nav flag:          ON (trial; Audi's picture with the flag for the last 200 m before the destination)"
+    else
+        [[ -f "$CLUSTER_DIR/komo_dest" ]] && rm -f "$CLUSTER_DIR/komo_dest" && print "nav flag:          removed $CLUSTER_DIR/komo_dest" && note "remove $CLUSTER_DIR/komo_dest"
+        if [[ -f "$NAVFLAG_SRC" ]]; then
+            print "nav flag:          ignored (nav_flag.txt needs the navigation hook: nav_box.txt or hud_arrows.txt on Audi software P2711 or P2873)"
+        elif [[ $NAVHOOK_ON -eq 1 ]]; then
+            print "nav flag:          OFF (trial; create Mods/ClusterIntegration/nav_flag.txt for Audi's picture with the flag near the destination)"
+        fi
+    fi
+    if [[ -f "$HUD_SRC" ]]; then
+        if [[ $NAVHOOK_ON -eq 1 ]]; then
+            NAVHUD_BOX=without
+            [[ $NAVBOX_ON -eq 1 ]] && NAVHUD_BOX=with
+            print "hud scene:         ON (the navigation hook draws the arrow on the head-up display, $NAVHUD_BOX the box in the cockpit)"
+        elif [[ $NAVBOX_FW -eq 0 ]]; then
+            print "hud scene:         OFF (the arrow on the head-up display needs the navigation hook, Audi software P2711 and P2873 only, this is oem=$OEM sw=$SOFTWARE_VERSION; the display keeps the street name)"
+        else
+            print "hud scene:         OFF (the navigation hook could not be installed, see the nav box lines above; the display keeps the street name)"
+        fi
+    fi
+fi
+
+# The ModKit's start at boot. After the mods the ModKit puts its own script in
+# place of the MMI's start program (/mnt/app/eso/bin/servicemgrmibhigh, the
+# original becomes servicemgrmibhigh0); that script runs the mod's
+# Persist/install.sh at every boot. When another patch already replaced the
+# start program, the ModKit stops with "error: unknown patch state" in
+# _ModKit_Update.log and nothing starts the mod's boot part. This only looks
+# and reports. Nothing else on the unit can stand in for the boot part: the
+# port for the CarPlay cockpit video needs root, and the programs the mod wraps
+# run as other users (a start from the dio_manager wrapper was tried on such a
+# unit, 2026-11-26, and could not open the port).
+SMG=/mnt/app/eso/bin/servicemgrmibhigh
+smg_is_program() {
+    [[ -f "$1" ]] || return 1
+    [[ "$(dd if="$1" bs=1 skip=1 count=3 2>/dev/null)" == "ELF" ]]
+}
+if [[ ! -f "$SMG" ]]; then
+    print "modkit boot:       skipped ($SMG not found)"
+elif smg_is_program "$SMG" || smg_is_program "${SMG}0"; then
+    print "modkit boot:       OK (the ModKit starts the mod at boot)"
+else
+    print "modkit boot:       WARN $SMG is the start script of another patch and there is no ${SMG}0; the ModKit will stop with \"unknown patch state\" and cannot start the mod at boot"
+    typeset smg_other
+    for smg_other in "$SMG"?*; do
+        smg_is_program "$smg_other" && print "modkit boot:       the original start program seems to be $smg_other (left alone)"
+    done
+    if [[ $ALTSCREEN -eq 1 ]]; then
+        print "modkit boot:       the CarPlay map will not show in the cockpit on this unit: without the boot part the port for its video stays closed. The mod cannot work around the other patch"
+    fi
 fi
 
 swap_binary_for_wrapper gal
@@ -793,7 +1237,7 @@ else
             print "restore original:  $APPS_DIR/dio_manager.real -> $APPS_DIR/dio_manager (carplay hook disabled)" && \
             note "restore $APPS_DIR/dio_manager from=$APPS_DIR/dio_manager.real"
     fi
-    print "carplay hook:      OFF (Audi default; create Mods/ClusterIntegration/enable_carplay.txt to install it)"
+    print "carplay hook:      OFF (Audi default; create Mods/ClusterIntegration/enable_carplay_hook.txt to install it with the Audi JAR)"
 fi
 
 # Diagnostic mode. If Mods/ClusterIntegration/diag.txt exists on the SD card,
@@ -908,6 +1352,26 @@ check_hook_symbols() {
 }
 check_hook_symbols
 [[ -n "$LSD_TAIL" && "$LSD_TAIL" != "$LSD_DIR/lsd.jar" ]] && rm -f "$LSD_TAIL"
+
+# Persist script: the ModKit copies Mods/<mod>/Persist with "cp -rf" after this
+# script. On a card written by macOS (FAT32) the QNX driver sees a bogus "..."
+# directory entry and that copy fails with "Filename too long", so the cluster
+# daemon would never be started at boot. Copy the one file by explicit path
+# here; the ModKit's own attempt afterwards may still fail and does no harm.
+PERSIST_SRC="$MOD_ROOT/Persist/install.sh"
+PERSIST_DST="/mnt/ota/modkit/Mods/${MOD_ROOT##*/}/Persist"
+if [[ -f "$PERSIST_SRC" ]]; then
+    if [[ ! -e /mnt/ota ]]; then mount -t qnx6 /dev/mnanda0t177.16 /mnt/ota 2>/dev/null; fi
+    mount -uw /mnt/ota 2>/dev/null
+    if mkdir -p "$PERSIST_DST" 2>/dev/null && cp -f "$PERSIST_SRC" "$PERSIST_DST/install.sh" 2>/dev/null; then
+        chmod 755 "$PERSIST_DST/install.sh" 2>/dev/null
+        print "persist script:    copied to $PERSIST_DST/install.sh (explicit path)"
+    else
+        print "persist script:    WARN could not copy $PERSIST_SRC to $PERSIST_DST"
+    fi
+else
+    print "persist script:    $PERSIST_SRC not visible to the unit"
+fi
 
 sync
 print ""
