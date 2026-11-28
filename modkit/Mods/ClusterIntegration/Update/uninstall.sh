@@ -1,208 +1,275 @@
 #!/bin/ksh
-#
-# Copyright (c) 2026 fifthBro
-# https://fifthbro.github.io
-#
-# Licensed under CC BY-NC-SA 4.0
-# https://creativecommons.org/licenses/by-nc-sa/4.0/
-# NOT FOR COMMERCIAL USE
-#
-# uninstall.sh 
-#
-# Idempotent uninstaller. Re-runs are safe.
-# - Restores original gal binary: removes wrapper at /mnt/app/eso/bin/apps/gal
-#   and moves gal.real back to gal.
-# - Same for dio_manager.
-# - Backs up and removes JAR + native binaries (altscreen.so and its packet
-#   filter script included) from their install dirs
-#   (every ClusterIntegration_* jar, which includes the Audi stand-in jar
-#   ClusterIntegration_StorageMountHandler_stub.jar).
-# - If NAME.real is missing but NAME is still our wrapper, restores the
-#   original from Backup/NAME.real on the SD card.
-# - Appends what it did to Backup/manifest.txt.
-
+# Copyright (c) 2026 fifthBro. Recovery improvements: CC BY-NC-SA 4.0.
+# See LICENSE.md. NOT FOR COMMERCIAL USE.
+# --check writes SD logs/probes only; --self-test uses an isolated SD sandbox.
+# Restores gal / dio_manager from NAME.real (or Backup/NAME.real), removes the
+# Persist copy under /mnt/ota, the mod's files (altscreen.so and its packet
+# filter script included), the navigation hook (navhook/navhook.sh) and every
+# ClusterIntegration_* jar, each after a verified backup on the card.
 set -u
-
 export MOD_PATH="${modPath:-${MOD_PATH:-}}"
-[[ -z "$MOD_PATH" ]] && { print -u2 "ERROR: MOD_PATH not set"; exit 1; }
-
-[[ ! -e /mnt/app ]] && mount -t qnx6 /dev/mnanda0t177.1 /mnt/app
-mount -uw /mnt/app/
-
-# Same PATH extension as install.sh (part of the unit's toolset lives under
-# /mnt/app/armle); appended, never prepended.
+[[ -n "$MOD_PATH" && -f "$MOD_PATH/logging.sh" && -f "$MOD_PATH/comparison.sh" ]] || { print -u2 'ERROR: MOD_PATH/logging.sh/comparison.sh missing'; exit 1; }
+MOD_PATH="$(cd "$MOD_PATH" && pwd)" || exit 1
 export PATH="${PATH:-/bin:/usr/bin}:/mnt/app/armle/usr/bin:/mnt/app/armle/bin:/usr/bin:/bin"
-
-export RELEASE_VERSION=`/mnt/app/armle/usr/bin/pc b:46924065:401 | cut -c 61- | sed ':a;N;$!ba;s/\n//g' | sed -e 's/\.//g' | sed -e 's/ //g'`
-export OEM="$(echo $RELEASE_VERSION | cut -d'_' -f3 | cut -b -2)"
-
-# No OEM gate on uninstall: every step below only restores or removes files
-# this mod created (gal.real / dio_manager.real, our JAR, our cluster dir),
-# so it is safe on Porsche, Audi, or any unit where the mod was forced in.
-print "Head unit:         release=$RELEASE_VERSION oem=$OEM"
-
-JAR_DIR=/mnt/app/eso/hmi/lsd/jars
-CLUSTER_DIR=/mnt/app/eso/bin/apps/cluster
+. "$MOD_PATH/logging.sh"
+ci_log_init rollback || exit 1
+CI_CHECK=0; CI_SELFTEST=0
+case "${1:-}" in
+    '') [[ $# -eq 0 ]] || exit 2 ;;
+    --check) [[ $# -eq 1 ]] || exit 2; CI_CHECK=1 ;;
+    --self-test) [[ $# -eq 1 ]] || exit 2; CI_SELFTEST=1 ;;
+    *) ci_log 'ERROR unknown argument'; exit 2 ;;
+esac
+# Release string, as install.sh reads it (log only; no OEM gate on uninstall:
+# every step restores or removes files this mod created).
+RELEASE_VERSION=""
+[[ -x /mnt/app/armle/usr/bin/pc ]] && RELEASE_VERSION=`/mnt/app/armle/usr/bin/pc b:46924065:401 2>/dev/null | cut -c 61- | sed ':a;N;$!ba;s/\n//g' | sed -e 's/\.//g' | sed -e 's/ //g'`
+ci_log "HEAD_UNIT release=${RELEASE_VERSION:-unknown}"
+# Everything the installer can put into the cluster folder. The komo_*
+# switches go after the navigation hook is out (it does nothing without them).
+CLUSTER_FILES="cluster gal_cluster.so dio_cluster.so cluster_config.json altscreen.so altscreen_pf.sh altscreen.conf altscreen_off diag_mode daemon_verbose daemon_size carplay_turns hud_feed gal_env"
+CLUSTER_SWITCHES="komo_feed komo_show komo_hook komo_tab komo_dest komo_hook.so"
 APPS_DIR=/mnt/app/eso/bin/apps
-
+JAR_DIR=/mnt/app/eso/hmi/lsd/jars
+CLUSTER_DIR="$APPS_DIR/cluster"
 BACKUP_DIR="$MOD_PATH/Backup"
-mkdir -p "$BACKUP_DIR" || { print -u2 "ERROR: cannot mkdir $BACKUP_DIR"; exit 2; }
-
-ts() { date +"%Y%m%d_%H%M%S"; }
-
+ci_run mkdir -p "$BACKUP_DIR" || exit 2
 MANIFEST="$BACKUP_DIR/manifest.txt"
-RUN_TS="$(ts)"
-note() { print "$RUN_TS $*" >> "$MANIFEST" 2>/dev/null; }
-note "run   uninstall $RELEASE_VERSION"
-
-is_wrapper_script() {
-    # Our wrappers start with "#!/bin/ksh"; the real binaries are ELF.
-    # dd is what the ModKit itself uses for this kind of check on QNX.
-    [[ -f "$1" ]] || return 1
-    [[ "$(dd if="$1" bs=1 count=10 2>/dev/null)" == "#!/bin/ksh" ]]
+note() { print -r -- "$CI_RUN_ID $*" >> "$MANIFEST"; }
+fail() { ci_log "ERROR $*"; ci_console "ERROR $*"; CI_RESULT=FAILED; }
+. "$MOD_PATH/comparison.sh"
+ci_compare_init || { fail 'No working strong comparison; live files untouched'; exit 3; }
+[[ -f "$MOD_PATH/elf-magic.bin" ]] || { fail 'ELF header fixture missing'; exit 3; }
+same() {
+    ci_log "VERIFY_BYTES source=$1 destination=$2 tool=$CI_COMPARE_TOOL"
+    ci_compare "$1" "$2"
+    typeset rc=$?
+    ci_log "VERIFY_RESULT rc=$rc source=$1 destination=$2"
+    return "$rc"
 }
-
-print "Slaying running processes before uninstall..."
-for proc in cluster gal gal.real dio_manager dio_manager.real; do
-    slay -f "$proc" 2>/dev/null
-    if [[ $? -eq 0 ]]; then
-        print "slay:              $proc"
-    fi
-done
-
-# Persisted copy of Mods/ClusterIntegration/Persist under /mnt/ota (placed there by
-# the ModKit, or by install.sh's explicit copy on cards written by macOS). Without
-# this the boot-time script would keep looking for a daemon that no longer exists.
-PERSIST_DIR="/mnt/ota/modkit/Mods/${MOD_PATH%/*}"
-PERSIST_DIR="/mnt/ota/modkit/Mods/${PERSIST_DIR##*/}"
-if [[ -d "$PERSIST_DIR" ]]; then
-    mount -uw /mnt/ota 2>/dev/null
-    rm -rf "$PERSIST_DIR" 2>/dev/null && print "remove persist:    $PERSIST_DIR" || print "WARN: could not remove $PERSIST_DIR"
-fi
-# The "Carplay Map" setting of the cockpit navigation menu (CarPlayMapSetting).
-if [[ -f /mnt/ota/modkit/carplay_map.txt ]]; then
-    mount -uw /mnt/ota 2>/dev/null
-    rm -f /mnt/ota/modkit/carplay_map.txt && print "remove:            /mnt/ota/modkit/carplay_map.txt"
-fi
-# The CarPlay map zoom the altScreen hook keeps across restarts (zoom_restore).
-if [[ -f /mnt/ota/modkit/altscreen_zoom.txt ]]; then
-    mount -uw /mnt/ota 2>/dev/null
-    rm -f /mnt/ota/modkit/altscreen_zoom.txt && print "remove:            /mnt/ota/modkit/altscreen_zoom.txt"
-fi
-print ""
-
-# Reverse of swap_binary_for_wrapper. If NAME.real exists, remove the
-# wrapper at NAME and move NAME.real -> NAME. If NAME.real doesn't exist,
-# nothing was swapped �� skip.
-restore_wrapped_binary() {
-    name="$1"
-    dst_active="$APPS_DIR/$name"
-    dst_real="$APPS_DIR/${name}.real"
-    sd_real_backup="$BACKUP_DIR/${name}.real"
-
-    if [[ ! -f "$dst_real" ]]; then
-        # Fallback: .real is gone but our wrapper is still in place and the
-        # SD card still holds the stable-name copy of the original binary.
-        if is_wrapper_script "$dst_active" && [[ -f "$sd_real_backup" ]]; then
-            bk="$BACKUP_DIR/${name}.wrapper.removed.$(ts)"
-            cp -p "$dst_active" "$bk" 2>/dev/null && print "backup wrapper:    $dst_active -> $bk"
-            cp -p "$sd_real_backup" "$dst_active" || { print -u2 "ERROR: restore from $sd_real_backup failed"; return 2; }
-            chmod 755 "$dst_active"
-            print "restore original:  $sd_real_backup -> $dst_active (from SD backup)"
-            note "restore $dst_active from=$sd_real_backup"
-            return 0
-        fi
-        if is_wrapper_script "$dst_active"; then
-            print -u2 "ERROR: $dst_active is our wrapper but neither $dst_real nor $sd_real_backup exists - cannot restore $name"
-            return 3
-        fi
-        print "skip restore:      $name (no $dst_real present)"
-        return 0
-    fi
-    if [[ -f "$dst_active" ]]; then
-        bk="$BACKUP_DIR/${name}.wrapper.removed.$(ts)"
-        cp -p "$dst_active" "$bk" 2>/dev/null && print "backup wrapper:    $dst_active -> $bk"
-        rm -f "$dst_active"
-    fi
-    mv "$dst_real" "$dst_active" || { print -u2 "ERROR: mv $name.real -> $name failed"; return 2; }
-    print "restore original:  $dst_real -> $dst_active"
-    note "restore $dst_active from=$dst_real"
+is_wrapper() { [[ -f "$1" && "$(dd if="$1" bs=1 count=10 2>/dev/null)" == '#!/bin/ksh' ]]; }
+# ELF magic is \177 E L F. Bytes 2-4 are read as text with dd (as is_wrapper
+# does), which works on every unit; the full 4-byte header is compared with
+# the fixture as well when a content comparator exists (counts and sizes
+# cannot tell \177ELF from #!/b).
+is_elf() {
+    typeset stamp header
+    [[ -f "$MOD_PATH/elf-magic.bin" ]] || return 1
+    [[ "$(dd if="$1" bs=1 skip=1 count=3 2>/dev/null)" == 'ELF' ]] || { ci_log "ELF_TEXT_CHECK_FAILED $1"; return 1; }
+    [[ $CI_COMPARE_STRENGTH == strong ]] || { ci_log "ELF_HEADER_CHECK text_only file=$1"; return 0; }
+    stamp=$(ci_stamp) || return 1
+    header="$CI_RUN_DIR/elf-header-$stamp.bin"
+    ci_run dd if="$1" of="$header" bs=1 count=4 || return 1
+    same "$header" "$MOD_PATH/elf-magic.bin"
 }
-
-backup_and_remove() {
-    f="$1"
-    if [[ ! -f "$f" ]]; then
-        print "skip absent:       $f"
-        return 0
-    fi
-    bk="$BACKUP_DIR/${f##*/}.removed.$(ts)"
-    cp -p "$f" "$bk" || { print -u2 "ERROR: backup failed: $f"; return 2; }
-    rm -f "$f"
-    print "remove:            $f -> $bk"
-    note "remove $f backup=$bk"
-}
-
-# need our .so files until processes restart, but removing them after the
-# restore is fine because next gal/dio_manager spawn won't use them). ──
-restore_wrapped_binary gal
-restore_wrapped_binary dio_manager
-
-backup_and_remove "$CLUSTER_DIR/cluster"
-backup_and_remove "$CLUSTER_DIR/gal_cluster.so"
-backup_and_remove "$CLUSTER_DIR/dio_cluster.so"
-backup_and_remove "$CLUSTER_DIR/cluster_config.json"
-# CarPlay map video (enable_carplay_altscreen.txt); altscreen.conf is the
-# optional per-car tuning file, kept in Backup/ like the rest. The packet
-# filter rule for TCP 6031 is gone after the next restart.
-backup_and_remove "$CLUSTER_DIR/altscreen.so"
-backup_and_remove "$CLUSTER_DIR/altscreen_pf.sh"
-[[ -f "$CLUSTER_DIR/altscreen.conf" ]] && backup_and_remove "$CLUSTER_DIR/altscreen.conf"
-[[ -f "$CLUSTER_DIR/altscreen_off" ]] && rm -f "$CLUSTER_DIR/altscreen_off" && print "remove:            $CLUSTER_DIR/altscreen_off" && note "remove $CLUSTER_DIR/altscreen_off"
-[[ -f "$CLUSTER_DIR/diag_mode" ]] && rm -f "$CLUSTER_DIR/diag_mode" && print "remove:            $CLUSTER_DIR/diag_mode" && note "remove $CLUSTER_DIR/diag_mode"
-[[ -f "$CLUSTER_DIR/daemon_verbose" ]] && rm -f "$CLUSTER_DIR/daemon_verbose" && print "remove:            $CLUSTER_DIR/daemon_verbose" && note "remove $CLUSTER_DIR/daemon_verbose"
-[[ -f "$CLUSTER_DIR/daemon_size" ]] && rm -f "$CLUSTER_DIR/daemon_size" && print "remove:            $CLUSTER_DIR/daemon_size" && note "remove $CLUSTER_DIR/daemon_size"
-[[ -f "$CLUSTER_DIR/carplay_turns" ]] && rm -f "$CLUSTER_DIR/carplay_turns" && print "remove:            $CLUSTER_DIR/carplay_turns" && note "remove $CLUSTER_DIR/carplay_turns"
-[[ -f "$CLUSTER_DIR/hud_feed" ]] && rm -f "$CLUSTER_DIR/hud_feed" && print "remove:            $CLUSTER_DIR/hud_feed" && note "remove $CLUSTER_DIR/hud_feed"
-# The navigation hook (nav_box.txt): the dependency comes out of the
-# navigation's libwatchdog.so first, then dog.so goes (navhook/navhook.sh).
-if [[ -f "$MOD_PATH/navhook/navhook.sh" ]]; then
-    . "$MOD_PATH/navhook/navhook.sh"
-    navhook_remove
-elif [[ -f /mnt/app/navigation/dog.so ]]; then
-    print "nav box:           WARN navhook/navhook.sh is missing on the card; /mnt/app/navigation/dog.so and libwatchdog.so are left as they are (the hook does nothing without its switch)"
-fi
-[[ -f "$CLUSTER_DIR/komo_feed" ]] && rm -f "$CLUSTER_DIR/komo_feed" && print "remove:            $CLUSTER_DIR/komo_feed" && note "remove $CLUSTER_DIR/komo_feed"
-[[ -f "$CLUSTER_DIR/komo_show" ]] && rm -f "$CLUSTER_DIR/komo_show" && print "remove:            $CLUSTER_DIR/komo_show" && note "remove $CLUSTER_DIR/komo_show"
-[[ -f "$CLUSTER_DIR/komo_hook" ]] && rm -f "$CLUSTER_DIR/komo_hook" && print "remove:            $CLUSTER_DIR/komo_hook" && note "remove $CLUSTER_DIR/komo_hook"
-[[ -f "$CLUSTER_DIR/komo_tab" ]] && rm -f "$CLUSTER_DIR/komo_tab" && print "remove:            $CLUSTER_DIR/komo_tab" && note "remove $CLUSTER_DIR/komo_tab"
-[[ -f "$CLUSTER_DIR/komo_dest" ]] && rm -f "$CLUSTER_DIR/komo_dest" && print "remove:            $CLUSTER_DIR/komo_dest" && note "remove $CLUSTER_DIR/komo_dest"
-[[ -f "$CLUSTER_DIR/komo_hook.so" ]] && rm -f "$CLUSTER_DIR/komo_hook.so" && print "remove:            $CLUSTER_DIR/komo_hook.so" && note "remove $CLUSTER_DIR/komo_hook.so"
-
-typeset j
-for j in "$JAR_DIR"/ClusterIntegration_* "$JAR_DIR"/AndroidAutoCluster_*; do
-    [[ -f "$j" ]] && backup_and_remove "$j"
-done
-
-# Anything else the installer recorded as "add" under the mod's own
-# directories (future files this fixed list does not know about). Only
-# paths inside $CLUSTER_DIR or our jar name pattern are considered, so a
-# stale or edited manifest cannot make this remove stock files.
-if [[ -f "$MANIFEST" ]]; then
-    typeset addf
-    awk '$2 == "add" && !seen[$3]++ { print $3 }' "$MANIFEST" 2>/dev/null | while read -r addf; do
-        case "$addf" in
-            "$CLUSTER_DIR"/*|"$JAR_DIR"/ClusterIntegration_*)
-                [[ -f "$addf" ]] && backup_and_remove "$addf"
-                ;;
-        esac
+if [[ $CI_SELFTEST -eq 1 ]]; then
+    # These are non-executable ELF-magic fixtures, never run as programs.
+    BACKUP_DIR="$CI_RUN_DIR/sandbox-backups"; MANIFEST="$BACKUP_DIR/manifest.txt"
+    APPS_DIR="$CI_RUN_DIR/sandbox-root/apps"; JAR_DIR="$CI_RUN_DIR/sandbox-root/jars"
+    CLUSTER_DIR="$APPS_DIR/cluster"
+    ci_run mkdir -p "$BACKUP_DIR" "$CLUSTER_DIR" "$JAR_DIR" || exit 2
+    for name in gal dio_manager; do
+        ci_run cp "$MOD_PATH/selftest-original.bin" "$APPS_DIR/$name.real" || exit 2
+        print -r -- '#!/bin/ksh' > "$APPS_DIR/$name" || exit 2
     done
+    for name in $CLUSTER_FILES $CLUSTER_SWITCHES; do
+        print -r -- 'sandbox mod file' > "$CLUSTER_DIR/$name" || exit 2
+    done
+    for name in ClusterIntegration_selftest.jar ClusterIntegration_StorageMountHandler_stub.jar AndroidAutoCluster_selftest.jar NaviCompass.jar AppDevelopment.jar; do
+        print -r -- "$name" > "$JAR_DIR/$name" || exit 2
+    done
+    # A card from an older uninstaller: timestamp-named copies and manifest lines.
+    print -r -- 'legacy copy' > "$BACKUP_DIR/cluster.removed.20260101_120000" || exit 2
+    print -r -- 'legacy wrapper' > "$BACKUP_DIR/gal.wrapper.removed.20260101_120001" || exit 2
+    print -r -- 'installer copy' > "$BACKUP_DIR/cluster_config.json.backup.20260101_115900" || exit 2
+    {
+        print -r -- "20260101_120000 remove $CLUSTER_DIR/cluster backup=/old/mount/Backup/cluster.removed.20260101_120000"
+        print -r -- "20260101_120001 restore $APPS_DIR/gal from=$APPS_DIR/gal.real"
+    } > "$MANIFEST" || exit 2
+    ci_log "SELFTEST_SCOPE=$CI_RUN_DIR/sandbox-root synthetic_data=true"
 fi
-
-if [[ -d "$CLUSTER_DIR" ]] && [[ -z "$(ls -A "$CLUSTER_DIR" 2>/dev/null)" ]]; then
-    rmdir "$CLUSTER_DIR" 2>/dev/null && print "rmdir empty:       $CLUSTER_DIR"
+# Convert timestamp-named copies on the card to run ids (migrate.sh). Never
+# blocks the uninstall; --check only reports what is pending.
+if [[ -f "$MOD_PATH/migrate.sh" ]]; then
+    . "$MOD_PATH/migrate.sh"
+    if [[ $CI_CHECK -eq 1 ]]; then ci_migrate_card check; else ci_migrate_card apply; fi || ci_log 'MIGRATE_INCOMPLETE uninstall continues; the rest is converted next time'
+else
+    ci_log 'MIGRATE_SKIP migrate.sh missing on the card'
 fi
-
-sync
-print ""
-print "Done."
-
+# Same fallback as install.sh: early in boot (failsafe.sh) /mnt/app may not
+# be mounted yet. It must happen before the originals are chosen, or a
+# missing tree reads as "nothing to restore". Not in --check / --self-test.
+if [[ $CI_CHECK -eq 0 && $CI_SELFTEST -eq 0 && ! -e /mnt/app ]]; then
+    ci_run mount -t qnx6 /dev/mnanda0t177.1 /mnt/app || ci_log 'MOUNT_FALLBACK_FAILED /mnt/app'
+fi
+ORIGINAL=""
+choose_original() {
+    typeset name=$1
+    ORIGINAL=""
+    if [[ -f "$APPS_DIR/$name" ]] && ! is_wrapper "$APPS_DIR/$name" &&
+       [[ "$(dd if="$APPS_DIR/$name" bs=1 skip=1 count=3 2>/dev/null)" == 'ELF' ]]; then
+        # Already the stock program (an earlier uninstall kept NAME.real, see
+        # install.sh migrate_leftover_real). A kept .real may be older than
+        # the program now on the unit, so it is never copied over it.
+        ci_log "RESTORE_SKIP name=$name already_a_program leftover_real=$([[ -f "$APPS_DIR/$name.real" ]] && print yes || print no)"
+        return 0
+    elif [[ -f "$APPS_DIR/$name.real" ]]; then
+        ORIGINAL="$APPS_DIR/$name.real"
+    elif is_wrapper "$APPS_DIR/$name"; then
+        [[ -f "$BACKUP_DIR/$name.real" ]] || { fail "Cannot restore $name: .real and SD backup missing"; return 1; }
+        ORIGINAL="$BACKUP_DIR/$name.real"
+    else
+        ci_log "RESTORE_SKIP name=$name no_wrapper_or_saved_original"
+        return 0
+    fi
+    is_elf "$ORIGINAL" || { fail "Original $name ELF header check failed"; return 1; }
+    ci_log "RESTORE_PLAN name=$name source=$ORIGINAL destination=$APPS_DIR/$name"
+}
+choose_original gal || exit 3; GAL_SOURCE=$ORIGINAL
+choose_original dio_manager || exit 3; DIO_SOURCE=$ORIGINAL
+ci_log "PREFLIGHT_OK check=$CI_CHECK selftest=$CI_SELFTEST"
+if [[ $CI_CHECK -eq 1 ]]; then CI_RESULT=CHECK_OK; exit 0; fi
+if [[ $CI_SELFTEST -eq 0 ]]; then
+    note "run   uninstall ${RELEASE_VERSION:-unknown} compare=$CI_COMPARE_TOOL/$CI_COMPARE_STRENGTH"
+    [[ -d "$APPS_DIR" && -d "$JAR_DIR" ]] || { fail 'Application filesystem missing after mount attempt'; exit 3; }
+    ci_run mount -uw /mnt/app/ || { fail 'Application remount failed'; exit 3; }
+fi
+backup_file() {
+    typeset src=$1 stamp dst
+    stamp=$(ci_stamp) || return 1
+    dst="$BACKUP_DIR/${src##*/}.removed.$stamp"
+    ci_run cp -p "$src" "$dst" || return 1
+    same "$src" "$dst" || return 1
+    note "backup $src copy=$dst" || return 1
+}
+stage_original() {
+    typeset name=$1 original=$2 stage="$APPS_DIR/$1.mib2p-restore-stage"
+    [[ -n "$original" ]] || return 0
+    [[ ! -e "$stage" ]] || { fail "Existing stage retained: $stage"; return 1; }
+    [[ ! -f "$APPS_DIR/$name" ]] || backup_file "$APPS_DIR/$name" || return 1
+    ci_run cp -p "$original" "$stage" || return 1
+    same "$original" "$stage" || return 1
+    ci_run chmod 755 "$stage" || return 1
+    ci_log "STAGE_READY $stage"
+}
+# Both executables are staged and verified before any process is stopped.
+stage_original gal "$GAL_SOURCE" || { fail 'GAL staging failed; live files untouched'; exit 4; }
+stage_original dio_manager "$DIO_SOURCE" || { fail 'DIO staging failed; live files untouched'; exit 4; }
+if [[ $CI_SELFTEST -eq 0 ]]; then
+    ci_run slay -f cluster || ci_log 'PROCESS_ABSENT_OR_STOP_FAILED cluster'
+    if [[ -n "$GAL_SOURCE" ]]; then
+        ci_run slay -f gal || ci_log 'PROCESS_ABSENT_OR_STOP_FAILED gal'
+        ci_run slay -f gal.real || ci_log 'PROCESS_ABSENT_OR_STOP_FAILED gal.real'
+    fi
+    if [[ -n "$DIO_SOURCE" ]]; then
+        ci_run slay -f dio_manager || ci_log 'PROCESS_ABSENT_OR_STOP_FAILED dio_manager'
+        ci_run slay -f dio_manager.real || ci_log 'PROCESS_ABSENT_OR_STOP_FAILED dio_manager.real'
+    fi
+else
+    ci_log 'SELFTEST_SKIP mount and process signals'
+fi
+restore_binary() {
+    typeset name=$1 original=$2
+    [[ -n "$original" ]] || return 0
+    ci_run mv -f "$APPS_DIR/$name.mib2p-restore-stage" "$APPS_DIR/$name" || return 1
+    same "$original" "$APPS_DIR/$name" || return 1
+    # Keep the last good .real / SD backup, instead of consuming it with mv.
+    note "restore $APPS_DIR/$name from=$original" || return 1
+    ci_log "RESTORED_AND_VERIFIED $name"
+}
+restore_binary gal "$GAL_SOURCE" || { fail 'GAL restore failed; helpers retained'; exit 5; }
+restore_binary dio_manager "$DIO_SOURCE" || { fail 'DIO restore failed; helpers retained'; exit 5; }
+ERRORS=0
+if [[ $CI_SELFTEST -eq 0 ]]; then
+    # Persisted copy of Mods/ClusterIntegration/Persist under /mnt/ota (placed
+    # there by the ModKit, or by install.sh on cards written by macOS); without
+    # this the boot-time script keeps looking for a daemon that is gone.
+    PERSIST_DIR="/mnt/ota/modkit/Mods/${MOD_PATH%/*}"
+    PERSIST_DIR="/mnt/ota/modkit/Mods/${PERSIST_DIR##*/}"
+    for f in "$PERSIST_DIR" /mnt/ota/modkit/carplay_map.txt /mnt/ota/modkit/altscreen_zoom.txt; do
+        [[ -e "$f" ]] || continue
+        ci_run mount -uw /mnt/ota || ci_log 'OTA_REMOUNT_FAILED'
+        # carplay_map.txt: the cockpit menu's "Carplay Map" setting;
+        # altscreen_zoom.txt: the CarPlay map zoom kept across restarts.
+        if ci_run rm -rf "$f" && [[ ! -e "$f" ]]; then
+            note "remove $f" || :
+        else
+            ci_log "WARN could not remove $f"
+            ERRORS=$((ERRORS + 1))
+        fi
+    done
+else
+    ci_log 'SELFTEST_SKIP /mnt/ota persist and settings'
+fi
+remove_added() {
+    typeset f=$1
+    [[ -f "$f" ]] || { ci_log "REMOVE_SKIP absent=$f"; return 0; }
+    backup_file "$f" || { fail "Backup failed; retaining $f"; return 1; }
+    ci_run rm -f "$f" || return 1
+    [[ ! -e "$f" ]] || return 1
+    note "remove $f" || return 1
+    ci_log "REMOVED $f"
+}
+# Remove known mod files, then constrained future additions recorded below.
+for name in $CLUSTER_FILES; do
+    remove_added "$CLUSTER_DIR/$name" || ERRORS=$((ERRORS + 1))
+done
+# The navigation hook (nav_box.txt): the dependency comes out of the
+# navigation's libwatchdog.so first, then dog.so goes. navhook.sh needs
+# print, note, MOD_PATH and BACKUP_DIR; 1 = something had to stay.
+if [[ $CI_SELFTEST -eq 1 ]]; then
+    ci_log 'SELFTEST_SKIP navigation hook'
+elif [[ -f "$MOD_PATH/navhook/navhook.sh" ]]; then
+    . "$MOD_PATH/navhook/navhook.sh"
+    navhook_remove || { ci_log 'NAVHOOK_PARTIAL see nav box line above'; ERRORS=$((ERRORS + 1)); }
+elif [[ -f /mnt/app/navigation/dog.so ]]; then
+    ci_log 'WARN navhook/navhook.sh is missing on the card; /mnt/app/navigation/dog.so and libwatchdog.so are left as they are (the hook does nothing without its switch)'
+fi
+for name in $CLUSTER_SWITCHES; do
+    remove_added "$CLUSTER_DIR/$name" || ERRORS=$((ERRORS + 1))
+done
+for jar in "$JAR_DIR"/ClusterIntegration_* "$JAR_DIR"/AndroidAutoCluster_*; do
+    [[ -f "$jar" ]] || continue
+    remove_added "$jar" || ERRORS=$((ERRORS + 1))
+done
+# Retain upstream's future-file cleanup, restricted to immediate children of
+# the mod directory. Reject traversal/subdirectories and never evaluate paths.
+if [[ -f "$MANIFEST" ]]; then
+    if ci_run cp "$MANIFEST" "$CI_RUN_DIR/manifest-before-cleanup.txt"; then
+        awk '$2 == "add" && !seen[$3]++ { print $3 }' "$CI_RUN_DIR/manifest-before-cleanup.txt" > "$CI_RUN_DIR/added-paths.txt" || ERRORS=$((ERRORS + 1))
+        while IFS= read -r added; do
+            case "$added" in
+                "$CLUSTER_DIR"/*)
+                    relative=${added#"$CLUSTER_DIR"/}
+                    case "$relative" in ''|.|..|*/*) ci_log "MANIFEST_PATH_REJECTED $added" ;;
+                        *) remove_added "$added" || ERRORS=$((ERRORS + 1)) ;;
+                    esac ;;
+                *) ci_log "MANIFEST_PATH_REJECTED $added" ;;
+            esac
+        done < "$CI_RUN_DIR/added-paths.txt"
+    else
+        ERRORS=$((ERRORS + 1))
+    fi
+fi
+if [[ -d "$CLUSTER_DIR" && -z "$(ls -A "$CLUSTER_DIR")" ]]; then
+    ci_run rmdir "$CLUSTER_DIR" || ERRORS=$((ERRORS + 1))
+fi
+ci_run sync || ERRORS=$((ERRORS + 1))
+if [[ $ERRORS -ne 0 ]]; then fail "ROLLBACK_ERRORS=$ERRORS"; exit 6; fi
+if [[ $CI_SELFTEST -eq 1 ]]; then
+    same "$APPS_DIR/gal.real" "$APPS_DIR/gal" || exit 6
+    same "$APPS_DIR/dio_manager.real" "$APPS_DIR/dio_manager" || exit 6
+    [[ ! -e "$CLUSTER_DIR/cluster" && ! -e "$JAR_DIR/ClusterIntegration_selftest.jar" ]] || exit 6
+    [[ -f "$JAR_DIR/NaviCompass.jar" && -f "$JAR_DIR/AppDevelopment.jar" ]] || exit 6
+    # migration: legacy names gone, run-id names present, installer copy kept,
+    # manifest reference followed the rename, original manifest kept
+    [[ ! -e "$BACKUP_DIR/cluster.removed.20260101_120000" && ! -e "$BACKUP_DIR/gal.wrapper.removed.20260101_120001" ]] || exit 6
+    [[ -f "$BACKUP_DIR/cluster_config.json.backup.20260101_115900" && -f "$BACKUP_DIR/manifest.legacy.txt" ]] || exit 6
+    ls "$BACKUP_DIR" | awk '/^cluster\.removed\.rollback-[0-9]+-[0-9]+$/ { c++ } /^gal\.wrapper\.removed\.rollback-[0-9]+-[0-9]+$/ { g++ } END { exit !(c >= 2 && g == 1) }' || exit 6
+    awk '/backup=\/old\/mount\/Backup\/cluster\.removed\.rollback-/ { f = 1 } /\.removed\.20260101_/ && !/^[^ ]+ migrate / { bad = 1 } END { exit !(f && !bad) }' "$MANIFEST" || exit 6
+    CI_RESULT=SELFTEST_OK
+else
+    CI_RESULT=ROLLBACK_OK
+fi
+ci_log 'UNINSTALL_COMPLETE no automatic reboot; restart MMI normally to reload Java'
+exit 0

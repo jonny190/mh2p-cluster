@@ -624,6 +624,41 @@ install_file() {
 }
 
 # Replace $APPS_DIR/NAME (binary) with the wrapper script from $MOD_PATH/NAME.
+# migrate_leftover_real NAME: a NAME.real next to a stock NAME is left over
+# from an uninstall that kept its source (uninstall.sh since #25 copies
+# NAME.real back and keeps it). It may be older than the program now on the
+# unit (a firmware or another mod changed it since), so it is never trusted:
+# it is kept on the card as Backup/NAME.real.stale.<ts> and removed, and the
+# swap below then treats the unit's NAME as the original, like a first
+# install. Only when NAME itself is a program (ELF), never our wrapper or
+# someone else's script. 1 = could not keep or remove it: do not swap.
+migrate_leftover_real() {
+    typeset name="$1" active real bk rc what
+    active="$APPS_DIR/$name"; real="$APPS_DIR/${name}.real"
+    [[ -f "$real" && -f "$active" ]] || return 0
+    [[ "$(dd if="$active" bs=1 count=10 2>/dev/null)" == "#!/bin/ksh" ]] && return 0
+    if [[ "$(dd if="$active" bs=1 skip=1 count=3 2>/dev/null)" != "ELF" ]]; then
+        print "leftover .real:    WARN $active is neither the mod's wrapper nor a program; $real left as it is"
+        return 0
+    fi
+    files_same "$active" "$real"; rc=$?
+    case $rc in
+        0) what="same as the program on the unit" ;;
+        1) what="differs from the program on the unit" ;;
+        *) what="not comparable on this unit" ;;
+    esac
+    bk="$BACKUP_DIR/${name}.real.stale.$(ts)"
+    [[ -e "$bk" ]] && bk="$bk.$$"
+    cp -p "$real" "$bk" || { print -u2 "ERROR: leftover .real: cannot keep $real on the card; $name not swapped"; return 1; }
+    files_same "$real" "$bk"
+    [[ $? -eq 1 ]] && { print -u2 "ERROR: leftover .real: the copy $bk does not verify; $name not swapped"; rm -f "$bk"; return 1; }
+    rm -f "$real"
+    [[ ! -e "$real" ]] || { print -u2 "ERROR: leftover .real: cannot remove $real; $name not swapped"; return 1; }
+    print "leftover .real:    $real ($what) -> $bk; $active is taken as the original"
+    note "migrate $real stale=$bk"
+    return 0
+}
+
 # Preserves the original binary at $APPS_DIR/NAME.real so uninstall can
 # restore it. Idempotent — if NAME.real already exists, the original is
 # already saved and we just refresh the wrapper.
@@ -1218,7 +1253,11 @@ else
     fi
 fi
 
-swap_binary_for_wrapper gal
+if migrate_leftover_real gal; then
+    swap_binary_for_wrapper gal
+else
+    print "gal wrapper:       not installed this run (see the leftover .real error above); the unit keeps its own gal"
+fi
 
 # CarPlay hook (dio_manager wrapper + dio_cluster.so). On Porsche it is always
 # installed. On Audi it is opt-in via Mods/ClusterIntegration/enable_carplay.txt:
@@ -1226,11 +1265,15 @@ swap_binary_for_wrapper gal
 # Porsche-derived object layouts, so on an untested unit it is risk without
 # benefit for an Android Auto user. Without the marker any earlier wrapper is
 # restored so the unit runs the stock dio_manager.
-if [[ $CARPLAY_HOOK -eq 1 ]]; then
+if ! migrate_leftover_real dio_manager; then
+    print "carplay hook:      unchanged this run (see the leftover .real error above)"
+elif [[ $CARPLAY_HOOK -eq 1 ]]; then
     swap_binary_for_wrapper dio_manager
     print "carplay hook:      ON"
 else
-    if [[ -f "$APPS_DIR/dio_manager.real" ]]; then
+    # Only our wrapper is replaced by dio_manager.real; a leftover .real next
+    # to the stock program was dealt with above.
+    if [[ -f "$APPS_DIR/dio_manager.real" ]] && [[ "$(dd if="$APPS_DIR/dio_manager" bs=1 count=10 2>/dev/null)" == "#!/bin/ksh" ]]; then
         bk="$BACKUP_DIR/dio_manager.wrapper.removed.$(ts)"
         cp -p "$APPS_DIR/dio_manager" "$bk" 2>/dev/null
         mv "$APPS_DIR/dio_manager.real" "$APPS_DIR/dio_manager" && \

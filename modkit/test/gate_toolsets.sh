@@ -17,7 +17,7 @@ mkjar() { # out.jar big? classes...   (central directory at the end, > 8 MB when
 setup() { # $1 release  $2 lsd.jar: none|aa|aa+sm  $3 jxe: none|aa|aa+sm  $4 markers
   rm -rf /mnt/app /fs /ifs; mkdir -p /mnt/app/armle/usr/bin /mnt/app/armle/bin /mnt/app/eso/hmi/lsd/jars /mnt/app/eso/bin/apps /mnt/app/eso/lib /ifs
   ln -sf /usr/bin/wc /mnt/app/armle/usr/bin/wc      # the unit keeps wc here, off the ModKit PATH
-  printf 'GALBIN\n' > /mnt/app/eso/bin/apps/gal; printf 'DIOBIN\n' > /mnt/app/eso/bin/apps/dio_manager; chmod 755 /mnt/app/eso/bin/apps/*
+  printf '\177ELFGALBIN\n' > /mnt/app/eso/bin/apps/gal; printf '\177ELFDIOBIN\n' > /mnt/app/eso/bin/apps/dio_manager; chmod 755 /mnt/app/eso/bin/apps/*
   printf '#!/bin/sh\nprintf "%%060d%%s\\n" 0 "'"$1"'"\n' > /mnt/app/armle/usr/bin/pc; chmod 755 /mnt/app/armle/usr/bin/pc
   # five small plugin jars like the unit's, none with the classes
   for j in AppDevelopment diag xEventRecorder xTcpKeyPanel xTcpLog; do mkjar /mnt/app/eso/hmi/lsd/jars/$j.jar 0 de/audi/plugins/$j/Plugin.class; done
@@ -37,6 +37,9 @@ setup() { # $1 release  $2 lsd.jar: none|aa|aa+sm  $3 jxe: none|aa|aa+sm  $4 mar
 }
 STUB=/mnt/app/eso/hmi/lsd/jars/ClusterIntegration_StorageMountHandler_stub.jar
 run() { "$M" "$MOD_PATH/install.sh" 2>&1; }
+# uninstall.sh prints only the log path, errors and a result line; its detail
+# (restore/remove lines, navhook's messages) is in the run's commands.log.
+uninst() { "$M" "$MOD_PATH/uninstall.sh" 2>&1; typeset rc=$?; cat "$(ls -td "$SCR/fakesd/Logs/ClusterIntegration"/rollback-* | head -1)/commands.log" 2>/dev/null | grep -v '^+'; return $rc; }
 echo "##### toolset $TS"
 echo "=== A: Audi, lsd.jar has AA but not SM, jxe has AA only"
 setup MH2p_ER_AUG35_P2873 aa aa "diag.txt"; out=$(run); rc=$?
@@ -67,8 +70,13 @@ echo "$out" | grep -q 'stand-in class:    OFF' && [[ ! -f $STUB ]] && res "B no_
 echo "$out" | grep -q "remove stand-in:   $STUB" && res "B removal logged" PASS || res "B removal logged" FAIL
 rm -f "$SCR/fakesd/Mods/ClusterIntegration/no_stub.txt"
 echo "=== C: uninstall removes everything incl. stub"
-run >/dev/null; out=$("$M" "$MOD_PATH/uninstall.sh" 2>&1)
-[[ ! -f $STUB && ! -f /mnt/app/eso/bin/apps/gal.real && "$(cat /mnt/app/eso/bin/apps/gal)" == "GALBIN" && -z "$(ls /mnt/app/eso/hmi/lsd/jars | grep ClusterIntegration)" ]] && res "C uninstall clean" PASS || res "C uninstall clean" FAIL
+run >/dev/null; out=$("$M" "$MOD_PATH/uninstall.sh" 2>&1); urc=$?
+[[ $urc == 0 && ! -f $STUB && -f /mnt/app/eso/bin/apps/gal.real && "$(cat /mnt/app/eso/bin/apps/gal)" == $'\177ELFGALBIN' && -z "$(ls /mnt/app/eso/hmi/lsd/jars | grep ClusterIntegration)" ]] && res "C uninstall clean" PASS || res "C uninstall clean rc=$urc" FAIL
+ULOG=$(ls -td "$SCR/fakesd/Logs/ClusterIntegration"/rollback-* | head -1)/commands.log
+# the e-tron has no content comparator: uninstall must still run, on wc counts
+if [[ $TS == audi_cmp ]]; then want='COMPARISON_TOOL=cmp strength=strong'; else want='COMPARISON_TOOL=wc strength=weak'; fi
+grep -q "$want" "$ULOG" && res "C comparison tier: ${want#COMPARISON_TOOL=}" PASS || res "C comparison tier ($want)" FAIL
+echo "$out" | grep -q "ClusterIntegration rollback: EXIT_STATUS=0 RESULT=ROLLBACK_OK" && res "C result line on the console" PASS || res "C result line on the console" FAIL
 echo "=== D: lsd.jar provides SM -> stub not needed (and removed if present)"
 setup MH2p_ER_AUG35_P2873 aa+sm aa+sm ""; touch $STUB; out=$(run)
 if echo "$out" | grep -q 'binary search:     none'; then
@@ -129,6 +137,7 @@ rm -f "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; out=$(run)
 [[ "$(cat $GE 2>/dev/null)" == 'GAL_CLUSTER_RES=1080' ]] && ! echo "$out" | grep -q 'remove gal env:' && res "I gal_env holds only the Audi default when gal_env.txt is gone" PASS || { res "I gal_env without gal_env.txt" FAIL; cat $GE; }
 printf 'GAL_CLUSTER_RES=720\n' > "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; out=$(run)
 [[ "$(cat $GE)" == 'GAL_CLUSTER_RES=720' ]] && ! echo "$out" | grep -q 'audi default:      GAL_CLUSTER_RES' && res "I GAL_CLUSTER_RES from gal_env.txt wins over the Audi default" PASS || { res "I GAL_CLUSTER_RES from gal_env.txt wins" FAIL; cat $GE; }
+printf '\177ELFGALBIN\n' > /mnt/app/eso/bin/apps/gal.real   # the uninstall below wants an ELF original
 printf 'GAL_CLUSTER_LOG=1\n' > "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; run >/dev/null; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
 [[ ! -f $GE && ! -d /mnt/app/eso/bin/apps/cluster ]] && res "I uninstall removes gal_env via manifest" PASS || res "I uninstall removes gal_env" FAIL
 printf 'on\n' > "$SCR/fakesd/Mods/ClusterIntegration/daemon_log.txt"; out=$(run)
@@ -258,12 +267,12 @@ touch "$NB"; run >/dev/null; needs || res "Q precondition: installed again" FAIL
 rm -f "$MOD_PATH/Backup/manifest.txt"; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
 cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so && ! -f $NV/libwatchdog.so.orig ]] && noswitch && res "Q uninstall: original bytes back, dog.so and switches gone (no manifest)" PASS || res "Q uninstall" FAIL
 run >/dev/null; needs || res "Q precondition: installed a third time" FAIL
-broken; out=$("$M" "$MOD_PATH/uninstall.sh" 2>&1)
+broken; out=$(uninst)
 cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && echo "$out" | grep -q "restore original:  $NV/libwatchdog.so.orig -> $NV/libwatchdog.so" && res "Q uninstall without a working helper: the kept original goes back" PASS || { res "Q uninstall without helper" FAIL; echo "$out" | grep -E 'nav box|restore'; }
 standin; : > "$NB"; run >/dev/null; needs || res "Q precondition: installed a fourth time" FAIL
-broken; rm -f $NV/libwatchdog.so.orig "$MOD_PATH/Backup"/libwatchdog.so.original*; out=$("$M" "$MOD_PATH/uninstall.sh" 2>&1)
+broken; rm -f $NV/libwatchdog.so.orig "$MOD_PATH/Backup"/libwatchdog.so.original*; out=$(uninst)
 needs && cmp -s "$MOD_PATH/navhook/dog.so" $NV/dog.so && noswitch && echo "$out" | grep -q "nav box:           WARN could not take dog.so out of $NV/libwatchdog.so" && res "Q no helper and no copy: dog.so stays with the library that needs it, switches gone" PASS || { res "Q dog.so stays" FAIL; echo "$out" | grep -E 'nav box|restore'; }
-standin; out=$("$M" "$MOD_PATH/uninstall.sh" 2>&1)
+standin; out=$(uninst)
 cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && res "Q a later uninstall with a working helper finishes the job" PASS || res "Q later uninstall" FAIL
 navsetup MH2p_ER_AUG35_P2711 4 48000000; touch "$NB"; standin; out=$(run)
 echo "$out" | grep -q 'nav box:           skipped (the navigation program is none of the builds the hook was written for: 48000000 bytes, known are 47516812 47923536' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && noswitch && res "Q another navigation build: skipped, nothing changed" PASS || { res "Q another build" FAIL; echo "$out" | grep 'nav box'; }
