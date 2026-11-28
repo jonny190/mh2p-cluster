@@ -16,6 +16,11 @@ case "${1:-}" in
     --self-test) [[ $# -eq 1 ]] || exit 2; CI_SELFTEST=1 ;;
     *) ci_log 'ERROR unknown argument'; exit 2 ;;
 esac
+# Release string, as install.sh reads it (log only; no OEM gate on uninstall:
+# every step restores or removes files this mod created).
+RELEASE_VERSION=""
+[[ -x /mnt/app/armle/usr/bin/pc ]] && RELEASE_VERSION=`/mnt/app/armle/usr/bin/pc b:46924065:401 2>/dev/null | cut -c 61- | sed ':a;N;$!ba;s/\n//g' | sed -e 's/\.//g' | sed -e 's/ //g'`
+ci_log "HEAD_UNIT release=${RELEASE_VERSION:-unknown}"
 APPS_DIR=/mnt/app/eso/bin/apps
 JAR_DIR=/mnt/app/eso/hmi/lsd/jars
 CLUSTER_DIR="$APPS_DIR/cluster"
@@ -23,7 +28,7 @@ BACKUP_DIR="$MOD_PATH/Backup"
 ci_run mkdir -p "$BACKUP_DIR" || exit 2
 MANIFEST="$BACKUP_DIR/manifest.txt"
 note() { print -r -- "$CI_RUN_ID $*" >> "$MANIFEST"; }
-fail() { ci_log "ERROR $*"; CI_RESULT=FAILED; }
+fail() { ci_log "ERROR $*"; ci_console "ERROR $*"; CI_RESULT=FAILED; }
 . "$MOD_PATH/comparison.sh"
 ci_compare_init || { fail 'No working strong comparison; live files untouched'; exit 3; }
 [[ -f "$MOD_PATH/elf-magic.bin" ]] || { fail 'ELF header fixture missing'; exit 3; }
@@ -35,11 +40,17 @@ same() {
     return "$rc"
 }
 is_wrapper() { [[ -f "$1" && "$(dd if="$1" bs=1 count=10 2>/dev/null)" == '#!/bin/ksh' ]]; }
+# ELF magic is \177 E L F. Bytes 2-4 are read as text with dd (as is_wrapper
+# does), which works on every unit; the full 4-byte header is compared with
+# the fixture as well when a content comparator exists (counts and sizes
+# cannot tell \177ELF from #!/b).
 is_elf() {
     typeset stamp header
+    [[ -f "$MOD_PATH/elf-magic.bin" ]] || return 1
+    [[ "$(dd if="$1" bs=1 skip=1 count=3 2>/dev/null)" == 'ELF' ]] || { ci_log "ELF_TEXT_CHECK_FAILED $1"; return 1; }
+    [[ $CI_COMPARE_STRENGTH == strong ]] || { ci_log "ELF_HEADER_CHECK text_only file=$1"; return 0; }
     stamp=$(ci_stamp) || return 1
     header="$CI_RUN_DIR/elf-header-$stamp.bin"
-    [[ -f "$MOD_PATH/elf-magic.bin" ]] || return 1
     ci_run dd if="$1" of="$header" bs=1 count=4 || return 1
     same "$header" "$MOD_PATH/elf-magic.bin"
 }
@@ -60,6 +71,12 @@ if [[ $CI_SELFTEST -eq 1 ]]; then
         print -r -- "$name" > "$JAR_DIR/$name" || exit 2
     done
     ci_log "SELFTEST_SCOPE=$CI_RUN_DIR/sandbox-root synthetic_data=true"
+fi
+# Same fallback as install.sh: early in boot (failsafe.sh) /mnt/app may not
+# be mounted yet. It must happen before the originals are chosen, or a
+# missing tree reads as "nothing to restore". Not in --check / --self-test.
+if [[ $CI_CHECK -eq 0 && $CI_SELFTEST -eq 0 && ! -e /mnt/app ]]; then
+    ci_run mount -t qnx6 /dev/mnanda0t177.1 /mnt/app || ci_log 'MOUNT_FALLBACK_FAILED /mnt/app'
 fi
 ORIGINAL=""
 choose_original() {
@@ -82,7 +99,8 @@ choose_original dio_manager || exit 3; DIO_SOURCE=$ORIGINAL
 ci_log "PREFLIGHT_OK check=$CI_CHECK selftest=$CI_SELFTEST"
 if [[ $CI_CHECK -eq 1 ]]; then CI_RESULT=CHECK_OK; exit 0; fi
 if [[ $CI_SELFTEST -eq 0 ]]; then
-    [[ -d "$APPS_DIR" && -d "$JAR_DIR" ]] || { fail 'Application filesystem missing; no guessed device mount'; exit 3; }
+    note "run   uninstall ${RELEASE_VERSION:-unknown} compare=$CI_COMPARE_TOOL/$CI_COMPARE_STRENGTH"
+    [[ -d "$APPS_DIR" && -d "$JAR_DIR" ]] || { fail 'Application filesystem missing after mount attempt'; exit 3; }
     ci_run mount -uw /mnt/app/ || { fail 'Application remount failed'; exit 3; }
 fi
 backup_file() {

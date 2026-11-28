@@ -344,9 +344,13 @@ To roll back:
 
 **Recovery scripts in this source tree:** the uninstaller now verifies backups
 and staged replacements, keeps `.real` originals, and uses numbered backup/log
-IDs rather than formatted dates. `--check` and an isolated `--self-test` are
+IDs rather than formatted dates. Verification uses the strongest comparison
+the unit has; an e-tron has no content comparator, so there (as in the
+installer) copies are checked by size plus `wc` counts and the log says
+`strength=weak`. Like the installer, it mounts `/mnt/app` itself if the
+failsafe runs before it is mounted. `--check` and an isolated `--self-test` are
 available; see [verified recovery](modkit/RECOVERY.md) for commands, comparison
-tool requirements and limitations. Existing release ZIPs need rebuilding to
+tiers and limitations. Existing release ZIPs need rebuilding to
 include these script changes.
 
 Keep the SD card: it is the only place the backup history lives. A factory firmware update rewrites `/mnt/app` and removes the mod along with the `.real` files anyway.

@@ -67,11 +67,12 @@ echo "$out" | grep -q "remove stand-in:   $STUB" && res "B removal logged" PASS 
 rm -f "$SCR/fakesd/Mods/ClusterIntegration/no_stub.txt"
 echo "=== C: uninstall removes everything incl. stub"
 run >/dev/null; out=$("$M" "$MOD_PATH/uninstall.sh" 2>&1); urc=$?
-if [[ $TS != audi_cmp ]]; then
-  [[ $urc == 3 && -f /mnt/app/eso/bin/apps/gal.real && -f /mnt/app/eso/bin/apps/cluster/cluster ]] && res "C no comparator: fail closed, live files retained" PASS || res "C no comparator rejection" FAIL
-else
-[[ ! -f $STUB && -f /mnt/app/eso/bin/apps/gal.real && "$(cat /mnt/app/eso/bin/apps/gal)" == $'\177ELFGALBIN' && -z "$(ls /mnt/app/eso/hmi/lsd/jars | grep ClusterIntegration)" ]] && res "C uninstall clean" PASS || res "C uninstall clean" FAIL
-fi
+[[ $urc == 0 && ! -f $STUB && -f /mnt/app/eso/bin/apps/gal.real && "$(cat /mnt/app/eso/bin/apps/gal)" == $'\177ELFGALBIN' && -z "$(ls /mnt/app/eso/hmi/lsd/jars | grep ClusterIntegration)" ]] && res "C uninstall clean" PASS || res "C uninstall clean rc=$urc" FAIL
+ULOG=$(ls -td "$SCR/fakesd/Logs/ClusterIntegration"/rollback-* | head -1)/commands.log
+# the e-tron has no content comparator: uninstall must still run, on wc counts
+if [[ $TS == audi_cmp ]]; then want='COMPARISON_TOOL=cmp strength=strong'; else want='COMPARISON_TOOL=wc strength=weak'; fi
+grep -q "$want" "$ULOG" && res "C comparison tier: ${want#COMPARISON_TOOL=}" PASS || res "C comparison tier ($want)" FAIL
+echo "$out" | grep -q "ClusterIntegration rollback: EXIT_STATUS=0 RESULT=ROLLBACK_OK" && res "C result line on the console" PASS || res "C result line on the console" FAIL
 echo "=== D: lsd.jar provides SM -> stub not needed (and removed if present)"
 setup MH2p_ER_AUG35_P2873 aa+sm aa+sm ""; touch $STUB; out=$(run)
 if echo "$out" | grep -q 'binary search:     none'; then
@@ -129,11 +130,7 @@ rm -f "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; out=$(run)
 [[ ! -f $GE ]] && echo "$out" | grep -q 'remove gal env:' && res "I gal_env removed when gal_env.txt is gone" PASS || res "I gal_env removed" FAIL
 printf '\177ELFGALBIN\n' > /mnt/app/eso/bin/apps/gal.real
 printf 'GAL_CLUSTER_LOG=1\n' > "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; run >/dev/null; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
-if [[ $TS == audi_cmp ]]; then
-  [[ ! -f $GE && ! -d /mnt/app/eso/bin/apps/cluster ]] && res "I uninstall removes gal_env via manifest" PASS || res "I uninstall removes gal_env" FAIL
-else
-  [[ -f $GE ]] && res "I no comparator: gal_env retained" PASS || res "I no comparator: gal_env retention" FAIL
-fi
+[[ ! -f $GE && ! -d /mnt/app/eso/bin/apps/cluster ]] && res "I uninstall removes gal_env via manifest" PASS || res "I uninstall removes gal_env" FAIL
 printf 'on\n' > "$SCR/fakesd/Mods/ClusterIntegration/daemon_log.txt"; out=$(run)
 DV=/mnt/app/eso/bin/apps/cluster/daemon_verbose
 [[ -f $DV ]] && echo "$out" | grep -q 'daemon log:        ON' && res "I daemon_log.txt installs the daemon_verbose marker" PASS || res "I daemon_log.txt marker" FAIL

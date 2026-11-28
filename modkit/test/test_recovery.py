@@ -3,7 +3,7 @@ import argparse, json, os, shutil, subprocess, tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 FILES = ('uninstall.sh', 'logging.sh', 'comparison.sh', 'elf-magic.bin', 'equal-a.bin', 'equal-b.bin', 'selftest-original.bin')
-CASES = [('', 0), ('backup', 4), ('corrupt_backup', 4), ('stage', 4), ('stage_dio', 4), ('corrupt_stage', 4), ('chmod_stage', 4), ('rename', 5), ('helper_backup', 6), ('jar_remove', 6), ('sync', 6), ('bad_original', 3), ('short_original', 3), ('header_read', 3), ('no_compare', 3), ('missing_magic', 3), ('wrong_magic', 3), ('bundle_good', 0), ('bundle_always_equal', 3), ('bundle_prefix', 3), ('bundle_io', 3), ('hash_only', 0)]
+CASES = [('', 0), ('backup', 4), ('corrupt_backup', 4), ('stage', 4), ('stage_dio', 4), ('corrupt_stage', 4), ('chmod_stage', 4), ('rename', 5), ('helper_backup', 6), ('jar_remove', 6), ('sync', 6), ('bad_original', 3), ('short_original', 3), ('header_read', 3), ('no_compare', 0), ('size_only', 0), ('weak_bad_original', 3), ('weak_corrupt_stage', 4), ('size_corrupt_stage', 4), ('missing_magic', 3), ('wrong_magic', 3), ('bundle_good', 0), ('bundle_always_equal', 0), ('bundle_prefix', 0), ('bundle_io', 0), ('hash_only', 0)]
 
 def bash_path(p):
     p = Path(p).resolve()
@@ -65,6 +65,17 @@ def main():
             assert (apps / 'cluster/cluster').exists()
         if fault == 'jar_remove':
             assert (jars / 'ClusterIntegration_selftest.jar').exists()
+        # Which comparison tier ran: a rejected helper falls back to wc counts,
+        # never to the helper, and the weak tiers say so in the log.
+        tier = {'no_compare': 'wc strength=weak', 'size_only': 'size strength=size',
+                'bundle_good': 'bundled strength=strong', 'hash_only': 'sha256sum strength=strong'}
+        if fault in tier:
+            assert 'COMPARISON_TOOL=' + tier[fault] in log, (fault, log)
+        if fault in ('bundle_always_equal', 'bundle_prefix', 'bundle_io'):
+            assert 'COMPARATOR_REJECTED bundled' in log and 'COMPARISON_TOOL=wc strength=weak' in log, (fault, log)
+        if fault in ('weak_bad_original',):
+            assert 'ELF_TEXT_CHECK_FAILED' in log, (fault, log)
+        assert 'ClusterIntegration rollback: EXIT_STATUS=%d' % expected in r.stdout, (fault, r.stdout)
         results.append(dict(case=fault or 'success', exit=r.returncode))
         print('PASS', fault or 'success')
     # Read-only check must never mount, signal or create uninstall markers.

@@ -11,7 +11,8 @@ print() {
 }
 whence() {
     case ${RECOVERY_FAULT:-} in
-        no_compare|bundle_*) case "$1" in cmp|sha256sum|md5sum|diff) return 1 ;; esac ;;
+        no_compare|weak_*|bundle_*) case "$1" in cmp|sha256sum|md5sum|cksum|sum|diff|od) return 1 ;; esac ;;
+        size_only|size_*) case "$1" in cmp|sha256sum|md5sum|cksum|sum|diff|od|wc) return 1 ;; esac ;;
         hash_only) case "$1" in cmp|diff) return 1 ;; esac ;;
     esac
     command -v "$1"
@@ -35,7 +36,8 @@ cp() {
     esac
     command cp "$@" || return $?
     case ${RECOVERY_FAULT:-} in
-        bad_original) [[ $dst != */sandbox-root/apps/gal.real ]] || printf BAD > "$dst" ;;
+        bad_original|weak_bad_original) [[ $dst != */sandbox-root/apps/gal.real ]] || printf BAD > "$dst" ;;
+        weak_corrupt_stage|size_corrupt_stage) [[ $dst != *gal.mib2p-restore-stage ]] || printf BAD > "$dst" ;;
         short_original) [[ $dst != */sandbox-root/apps/gal.real ]] || printf '\177EL' > "$dst" ;;
         corrupt_backup) [[ $dst != *gal.removed.* ]] || printf BAD > "$dst" ;;
         corrupt_stage) [[ $dst != *gal.mib2p-restore-stage ]] || printf BAD > "$dst" ;;

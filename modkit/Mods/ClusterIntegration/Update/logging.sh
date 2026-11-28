@@ -26,11 +26,15 @@ ci_stamp() {
     done
     return 1
 }
+# ci_console MSG: one line for whoever started the script (the ModKit log,
+# failsafe.log or an SSH session); everything else goes to commands.log.
+ci_console() { print -r -- "ClusterIntegration $CI_ROLE: $*" >&3 2>/dev/null; }
 ci_finish() {
     typeset final_rc=$1
     set +x
     ci_log "EXIT_STATUS=$final_rc RESULT=$CI_RESULT"
     print -r -- "EXIT_STATUS=$final_rc RESULT=$CI_RESULT LOG=$CI_LOG" > "$CI_RUN_DIR/result.txt" || final_rc=1
+    ci_console "EXIT_STATUS=$final_rc RESULT=$CI_RESULT comparison=${CI_COMPARE_TOOL:-none}/${CI_COMPARE_STRENGTH:-none} log=$CI_LOG"
     exit "$final_rc"
 }
 ci_log_init() {
@@ -51,6 +55,7 @@ ci_log_init() {
     CI_RUN_DIR="$(cd "$CI_RUN_DIR" && pwd)" || return 1
     CI_LOG="$CI_RUN_DIR/commands.log"
     print -r -- "ClusterIntegration $CI_ROLE log: $CI_LOG"
+    exec 3>&1
     exec >> "$CI_LOG" 2>&1
     trap 'ci_finish $?' 0
     ci_log "ENTRY parent=${PPID:-unknown} mod_path=$MOD_PATH"
