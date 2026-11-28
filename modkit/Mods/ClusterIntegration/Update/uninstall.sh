@@ -2,6 +2,10 @@
 # Copyright (c) 2026 fifthBro. Recovery improvements: CC BY-NC-SA 4.0.
 # See LICENSE.md. NOT FOR COMMERCIAL USE.
 # --check writes SD logs/probes only; --self-test uses an isolated SD sandbox.
+# Restores gal / dio_manager from NAME.real (or Backup/NAME.real), removes the
+# Persist copy under /mnt/ota, the mod's files (altscreen.so and its packet
+# filter script included), the navigation hook (navhook/navhook.sh) and every
+# ClusterIntegration_* jar, each after a verified backup on the card.
 set -u
 export MOD_PATH="${modPath:-${MOD_PATH:-}}"
 [[ -n "$MOD_PATH" && -f "$MOD_PATH/logging.sh" && -f "$MOD_PATH/comparison.sh" ]] || { print -u2 'ERROR: MOD_PATH/logging.sh/comparison.sh missing'; exit 1; }
@@ -21,6 +25,10 @@ esac
 RELEASE_VERSION=""
 [[ -x /mnt/app/armle/usr/bin/pc ]] && RELEASE_VERSION=`/mnt/app/armle/usr/bin/pc b:46924065:401 2>/dev/null | cut -c 61- | sed ':a;N;$!ba;s/\n//g' | sed -e 's/\.//g' | sed -e 's/ //g'`
 ci_log "HEAD_UNIT release=${RELEASE_VERSION:-unknown}"
+# Everything the installer can put into the cluster folder. The komo_*
+# switches go after the navigation hook is out (it does nothing without them).
+CLUSTER_FILES="cluster gal_cluster.so dio_cluster.so cluster_config.json altscreen.so altscreen_pf.sh altscreen.conf altscreen_off diag_mode daemon_verbose daemon_size carplay_turns hud_feed gal_env"
+CLUSTER_SWITCHES="komo_feed komo_show komo_hook komo_tab komo_dest komo_hook.so"
 APPS_DIR=/mnt/app/eso/bin/apps
 JAR_DIR=/mnt/app/eso/hmi/lsd/jars
 CLUSTER_DIR="$APPS_DIR/cluster"
@@ -64,7 +72,7 @@ if [[ $CI_SELFTEST -eq 1 ]]; then
         ci_run cp "$MOD_PATH/selftest-original.bin" "$APPS_DIR/$name.real" || exit 2
         print -r -- '#!/bin/ksh' > "$APPS_DIR/$name" || exit 2
     done
-    for name in cluster gal_cluster.so dio_cluster.so cluster_config.json diag_mode daemon_verbose gal_env; do
+    for name in $CLUSTER_FILES $CLUSTER_SWITCHES; do
         print -r -- 'sandbox mod file' > "$CLUSTER_DIR/$name" || exit 2
     done
     for name in ClusterIntegration_selftest.jar ClusterIntegration_StorageMountHandler_stub.jar AndroidAutoCluster_selftest.jar NaviCompass.jar AppDevelopment.jar; do
@@ -149,6 +157,27 @@ restore_binary() {
 restore_binary gal "$GAL_SOURCE" || { fail 'GAL restore failed; helpers retained'; exit 5; }
 restore_binary dio_manager "$DIO_SOURCE" || { fail 'DIO restore failed; helpers retained'; exit 5; }
 ERRORS=0
+if [[ $CI_SELFTEST -eq 0 ]]; then
+    # Persisted copy of Mods/ClusterIntegration/Persist under /mnt/ota (placed
+    # there by the ModKit, or by install.sh on cards written by macOS); without
+    # this the boot-time script keeps looking for a daemon that is gone.
+    PERSIST_DIR="/mnt/ota/modkit/Mods/${MOD_PATH%/*}"
+    PERSIST_DIR="/mnt/ota/modkit/Mods/${PERSIST_DIR##*/}"
+    for f in "$PERSIST_DIR" /mnt/ota/modkit/carplay_map.txt /mnt/ota/modkit/altscreen_zoom.txt; do
+        [[ -e "$f" ]] || continue
+        ci_run mount -uw /mnt/ota || ci_log 'OTA_REMOUNT_FAILED'
+        # carplay_map.txt: the cockpit menu's "Carplay Map" setting;
+        # altscreen_zoom.txt: the CarPlay map zoom kept across restarts.
+        if ci_run rm -rf "$f" && [[ ! -e "$f" ]]; then
+            note "remove $f" || :
+        else
+            ci_log "WARN could not remove $f"
+            ERRORS=$((ERRORS + 1))
+        fi
+    done
+else
+    ci_log 'SELFTEST_SKIP /mnt/ota persist and settings'
+fi
 remove_added() {
     typeset f=$1
     [[ -f "$f" ]] || { ci_log "REMOVE_SKIP absent=$f"; return 0; }
@@ -159,7 +188,21 @@ remove_added() {
     ci_log "REMOVED $f"
 }
 # Remove known mod files, then constrained future additions recorded below.
-for name in cluster gal_cluster.so dio_cluster.so cluster_config.json diag_mode daemon_verbose gal_env; do
+for name in $CLUSTER_FILES; do
+    remove_added "$CLUSTER_DIR/$name" || ERRORS=$((ERRORS + 1))
+done
+# The navigation hook (nav_box.txt): the dependency comes out of the
+# navigation's libwatchdog.so first, then dog.so goes. navhook.sh needs
+# print, note, MOD_PATH and BACKUP_DIR; 1 = something had to stay.
+if [[ $CI_SELFTEST -eq 1 ]]; then
+    ci_log 'SELFTEST_SKIP navigation hook'
+elif [[ -f "$MOD_PATH/navhook/navhook.sh" ]]; then
+    . "$MOD_PATH/navhook/navhook.sh"
+    navhook_remove || { ci_log 'NAVHOOK_PARTIAL see nav box line above'; ERRORS=$((ERRORS + 1)); }
+elif [[ -f /mnt/app/navigation/dog.so ]]; then
+    ci_log 'WARN navhook/navhook.sh is missing on the card; /mnt/app/navigation/dog.so and libwatchdog.so are left as they are (the hook does nothing without its switch)'
+fi
+for name in $CLUSTER_SWITCHES; do
     remove_added "$CLUSTER_DIR/$name" || ERRORS=$((ERRORS + 1))
 done
 for jar in "$JAR_DIR"/ClusterIntegration_* "$JAR_DIR"/AndroidAutoCluster_*; do

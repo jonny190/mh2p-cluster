@@ -15,11 +15,34 @@
 DIO_PRELOAD="/mnt/app/eso/bin/apps/cluster/dio_cluster.so"
 DIO_PRELOAD_LOG="/tmp/dio_preload.log"
 
+# Audi with enable_carplay_altscreen.txt: the installer puts altscreen.so
+# (CarPlay instrument-cluster video) next to dio_cluster.so, and it is
+# preloaded instead of it.
+if [ -f /mnt/app/eso/bin/apps/cluster/altscreen.so ]; then
+    DIO_PRELOAD="/mnt/app/eso/bin/apps/cluster/altscreen.so"
+fi
+
+# carplay_turns.txt on the card (marker cluster/carplay_turns), trial: load the
+# turn-by-turn hook next to altscreen.so, so the iPhone's route guidance
+# reaches the Java side while the cockpit map runs. The two hooks take over
+# different functions (four iAP2 ones here, AirPlay ones and select() there)
+# and both pass on with dlsym(RTLD_NEXT). Wireless CarPlay only.
+DIO_TURNS=""
+if [ "$DIO_PRELOAD" = /mnt/app/eso/bin/apps/cluster/altscreen.so ] &&
+   [ -f /mnt/app/eso/bin/apps/cluster/carplay_turns ] &&
+   [ -f /mnt/app/eso/bin/apps/cluster/dio_cluster.so ]; then
+    DIO_TURNS="/mnt/app/eso/bin/apps/cluster/dio_cluster.so"
+fi
+
 echo -e "\ndio_date: $(date)"  >> $DIO_PRELOAD_LOG
 
 if [ -f $DIO_PRELOAD ]; then
     export LD_PRELOAD=$DIO_PRELOAD
     echo "dio_preload: $DIO_PRELOAD" found >> $DIO_PRELOAD_LOG
+    if [ -n "$DIO_TURNS" ]; then
+        export LD_PRELOAD=$DIO_PRELOAD:$DIO_TURNS
+        echo "dio_preload: $DIO_TURNS as well (carplay_turns)" >> $DIO_PRELOAD_LOG
+    fi
 else
     echo "error preload: $DIO_PRELOAD not found" >> $DIO_PRELOAD_LOG
 fi

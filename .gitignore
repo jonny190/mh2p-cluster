@@ -1,4 +1,8 @@
 __pycache__/
 *.pyc
-
+# build outputs of src/navhook/build.sh (the installed copies are under modkit/)
+src/navhook/komo_hook.so
+src/navhook/addneeded
+.DS_Store
+# host test output of modkit/test/test_recovery.py
 /build-local/

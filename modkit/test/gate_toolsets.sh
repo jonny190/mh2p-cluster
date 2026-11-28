@@ -28,6 +28,7 @@ setup() { # $1 release  $2 lsd.jar: none|aa|aa+sm  $3 jxe: none|aa|aa+sm  $4 mar
   rm -rf "$SCR/fakesd"; mkdir -p "$SCR/fakesd/Mods/ClusterIntegration"; cp -r "$REPO/modkit/Mods/ClusterIntegration/Update" "$SCR/fakesd/Mods/ClusterIntegration/"
   cp "$SCR/zip34/Mods/ClusterIntegration/Update/ClusterIntegration_v0034_beta2_candidate_90d0b76.jar" "$SCR/fakesd/Mods/ClusterIntegration/Update/"
   for f in cluster gal_cluster.so dio_cluster.so; do printf 'payload %s\n' "$f" > "$SCR/fakesd/Mods/ClusterIntegration/Update/$f"; done
+  printf 'payload aa cluster\n' > "$SCR/fakesd/Mods/ClusterIntegration/Update/aa_only/cluster"
   cp $SCR/zip34/Mods/ClusterIntegration/Update/cluster_config.json "$SCR/fakesd/Mods/ClusterIntegration/Update/"
   # keep the restricted PATH: the unit's /usr/bin is QNX, the harness box's is not
   sed -i 's|^export PATH=.*|export PATH="$PATH:/mnt/app/armle/usr/bin:/mnt/app/armle/bin"|' "$SCR/fakesd/Mods/ClusterIntegration/Update/install.sh" "$SCR/fakesd/Mods/ClusterIntegration/Update/uninstall.sh"
@@ -36,6 +37,9 @@ setup() { # $1 release  $2 lsd.jar: none|aa|aa+sm  $3 jxe: none|aa|aa+sm  $4 mar
 }
 STUB=/mnt/app/eso/hmi/lsd/jars/ClusterIntegration_StorageMountHandler_stub.jar
 run() { "$M" "$MOD_PATH/install.sh" 2>&1; }
+# uninstall.sh prints only the log path, errors and a result line; its detail
+# (restore/remove lines, navhook's messages) is in the run's commands.log.
+uninst() { "$M" "$MOD_PATH/uninstall.sh" 2>&1; typeset rc=$?; cat "$(ls -td "$SCR/fakesd/Logs/ClusterIntegration"/rollback-* | head -1)/commands.log" 2>/dev/null | grep -v '^+'; return $rc; }
 echo "##### toolset $TS"
 echo "=== A: Audi, lsd.jar has AA but not SM, jxe has AA only"
 setup MH2p_ER_AUG35_P2873 aa aa "diag.txt"; out=$(run); rc=$?
@@ -94,9 +98,10 @@ echo "$out" | grep -q 'stand-in class:    ON (presence of StorageMountHandler co
 echo "=== G: Porsche never gets the stub"
 setup MH2p_US_PO416_P2870 aa aa ""; out=$(run)
 [[ ! -f $STUB ]] && ! echo "$out" | grep -q 'stand-in class:' && res "G Porsche: no stub line, no stub" PASS || res "G Porsche no stub" FAIL
+! echo "$out" | grep -q 'audi default' && [[ ! -f /mnt/app/eso/bin/apps/cluster/gal_env ]] && grep -q '"gal_h264": { "codecRes": 720,  "mode": "letter"' /mnt/app/eso/bin/apps/cluster/cluster_config.json && res "G Porsche: no Audi defaults (gal_h264 as shipped, no gal_env)" PASS || res "G Porsche: no Audi defaults" FAIL
 echo "$out" | grep -q 'WARNING: StorageMountHandler not found in this Porsche' && res "G Porsche warning when SM missing (search worked)" PASS || res "G Porsche warning (or skipped)" "n/a"
 echo "=== H: backup verification path"
-setup MH2p_ER_AUG35_P2873 aa aa ""; run >/dev/null; printf 'changed\n' > "$MOD_PATH/cluster"; out=$(run)
+setup MH2p_ER_AUG35_P2873 aa aa ""; run >/dev/null; printf 'changed\n' > "$MOD_PATH/aa_only/cluster"; out=$(run)
 echo "$out" | grep -E 'file compare|backup verified|backup target.*cluster ' | sed 's/^/    | /'
 echo "$out" | grep -q 'backup target:     /mnt/app/eso/bin/apps/cluster/cluster ->' && res "H changed file backed up and replaced" PASS || res "H changed file replaced" FAIL
 if echo "$out" | grep -q 'file compare:      wc'; then echo "$out" | grep -q 'backup verified:   by size, line and word counts' && res "H wc fingerprint verification reported" PASS || res "H wc fingerprint reported" FAIL; elif echo "$out" | grep -q 'file compare:      size only'; then echo "$out" | grep -q 'backup verified:   by size only' && res "H size-only verification reported" PASS || res "H size-only reported" FAIL; else res "H content comparator used" PASS; fi
@@ -121,14 +126,18 @@ PY
 echo "$out" | grep -q "config override:   WARN 'config.bad'" && res "I unknown block.key ignored" PASS || res "I unknown block.key ignored" FAIL
 echo "$out" | grep -q "WARN 'gal_h264.nested' value" && res "I non-scalar value rejected" PASS || res "I non-scalar value rejected" FAIL
 GE=/mnt/app/eso/bin/apps/cluster/gal_env
-[[ "$(cat $GE)" == $'GAL_CLUSTER_INSET_TOP=180\nGAL_CLUSTER_INSET_BOTTOM=180\nGAL_CLUSTER_LOG=1' ]] && res "I gal_env holds only valid lines (CR/comments/PATH/spaces dropped)" PASS || { res "I gal_env content" FAIL; cat $GE; }
+[[ "$(cat $GE)" == $'GAL_CLUSTER_INSET_TOP=180\nGAL_CLUSTER_INSET_BOTTOM=180\nGAL_CLUSTER_LOG=1\nGAL_CLUSTER_RES=1080' ]] && res "I gal_env holds only valid lines (CR/comments/PATH/spaces dropped) plus the Audi default" PASS || { res "I gal_env content" FAIL; cat $GE; }
+echo "$out" | grep -q 'audi default:      GAL_CLUSTER_RES=1080 (gal env)' && res "I Audi default GAL_CLUSTER_RES logged" PASS || res "I Audi default GAL_CLUSTER_RES logged" FAIL
+echo "$out" | grep -q 'audi default:      gal_h264.panY = 0.0' && res "I Audi gal_h264 defaults logged (overrides applied after them)" PASS || res "I Audi gal_h264 defaults logged" FAIL
 grep -q "add $GE" "$MOD_PATH/Backup/manifest.txt" && res "I gal_env recorded as add" PASS || res "I gal_env recorded as add" FAIL
 printf '#!/bin/sh\necho "TOP=$GAL_CLUSTER_INSET_TOP LOG=$GAL_CLUSTER_LOG MERGE=${GAL_CLUSTER_MERGE:-unset}"\n' > /mnt/app/eso/bin/apps/gal.real; chmod 755 /mnt/app/eso/bin/apps/gal.real
 mksh /mnt/app/eso/bin/apps/gal 2>/dev/null | grep -q 'TOP=180 LOG=1 MERGE=unset' && res "I wrapper exports gal_env (live mode)" PASS || res "I wrapper exports gal_env" FAIL
 grep -q 'gal env: GAL_CLUSTER_LOG=1' /tmp/gal_preload.log && res "I wrapper logs the env lines" PASS || res "I wrapper logs env" FAIL
 rm -f "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; out=$(run)
-[[ ! -f $GE ]] && echo "$out" | grep -q 'remove gal env:' && res "I gal_env removed when gal_env.txt is gone" PASS || res "I gal_env removed" FAIL
-printf '\177ELFGALBIN\n' > /mnt/app/eso/bin/apps/gal.real
+[[ "$(cat $GE 2>/dev/null)" == 'GAL_CLUSTER_RES=1080' ]] && ! echo "$out" | grep -q 'remove gal env:' && res "I gal_env holds only the Audi default when gal_env.txt is gone" PASS || { res "I gal_env without gal_env.txt" FAIL; cat $GE; }
+printf 'GAL_CLUSTER_RES=720\n' > "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; out=$(run)
+[[ "$(cat $GE)" == 'GAL_CLUSTER_RES=720' ]] && ! echo "$out" | grep -q 'audi default:      GAL_CLUSTER_RES' && res "I GAL_CLUSTER_RES from gal_env.txt wins over the Audi default" PASS || { res "I GAL_CLUSTER_RES from gal_env.txt wins" FAIL; cat $GE; }
+printf '\177ELFGALBIN\n' > /mnt/app/eso/bin/apps/gal.real   # the uninstall below wants an ELF original
 printf 'GAL_CLUSTER_LOG=1\n' > "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"; run >/dev/null; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
 [[ ! -f $GE && ! -d /mnt/app/eso/bin/apps/cluster ]] && res "I uninstall removes gal_env via manifest" PASS || res "I uninstall removes gal_env" FAIL
 printf 'on\n' > "$SCR/fakesd/Mods/ClusterIntegration/daemon_log.txt"; out=$(run)
@@ -136,6 +145,37 @@ DV=/mnt/app/eso/bin/apps/cluster/daemon_verbose
 [[ -f $DV ]] && echo "$out" | grep -q 'daemon log:        ON' && res "I daemon_log.txt installs the daemon_verbose marker" PASS || res "I daemon_log.txt marker" FAIL
 rm -f "$SCR/fakesd/Mods/ClusterIntegration/daemon_log.txt"; out=$(run)
 [[ ! -f $DV ]] && echo "$out" | grep -q 'daemon log:        OFF' && res "I daemon_verbose removed when daemon_log.txt is gone" PASS || res "I daemon_verbose removed" FAIL
+DS=/mnt/app/eso/bin/apps/cluster/daemon_size
+echo "$out" | grep -q 'cockpit size:      detected by the daemon (cockpit_size.txt' && [[ ! -f $DS ]] && res "I no cockpit_size.txt: daemon detects the size" PASS || res "I no cockpit_size.txt" FAIL
+printf '1920x722\r\n' > "$SCR/fakesd/Mods/ClusterIntegration/cockpit_size.txt"; out=$(run)
+[[ "$(cat $DS 2>/dev/null)" == 'xres=1920 yres=722' ]] && echo "$out" | grep -q 'cockpit size:      xres=1920 yres=722 (cockpit_size.txt' && res "I cockpit_size.txt installs daemon_size (CR dropped)" PASS || { res "I cockpit_size.txt installs daemon_size" FAIL; cat $DS; }
+grep -q "add $DS" "$MOD_PATH/Backup/manifest.txt" && res "I daemon_size recorded as add" PASS || res "I daemon_size recorded as add" FAIL
+out=$(run); echo "$out" | grep -q "skip identical:    $DS" && res "I unchanged cockpit size is not rewritten" PASS || res "I unchanged cockpit size" FAIL
+printf '# Q3\n  1280 X 640   # first valid line wins\n1540x720\n' > "$SCR/fakesd/Mods/ClusterIntegration/cockpit_size.txt"; out=$(run)
+[[ "$(cat $DS 2>/dev/null)" == 'xres=1280 yres=640' ]] && res "I cockpit size: comments and blanks dropped, first valid line wins" PASS || { res "I cockpit size comments" FAIL; cat $DS; }
+printf 'xres=1920 yres=722; rm -rf /\n32x722\n1920x5000\n1920\n' > "$SCR/fakesd/Mods/ClusterIntegration/cockpit_size.txt"; out=$(run)
+[[ ! -f $DS ]] && echo "$out" | grep -q 'cockpit size:      WARN cockpit_size.txt has no line like 1920x722' && echo "$out" | grep -q "cockpit size:      detected by the daemon (removed $DS)" && res "I invalid cockpit_size.txt is ignored and daemon_size removed" PASS || { res "I invalid cockpit_size.txt" FAIL; cat $DS; }
+printf '1920x722\n' > "$SCR/fakesd/Mods/ClusterIntegration/cockpit_size.txt"; run >/dev/null; rm -f "$SCR/fakesd/Mods/ClusterIntegration/cockpit_size.txt"; out=$(run)
+[[ ! -f $DS ]] && echo "$out" | grep -q "cockpit size:      detected by the daemon (removed $DS)" && res "I daemon_size removed when cockpit_size.txt is gone" PASS || res "I daemon_size removed" FAIL
+printf '1920x722\n' > "$SCR/fakesd/Mods/ClusterIntegration/cockpit_size.txt"; run >/dev/null; rm -f "$MOD_PATH/Backup/manifest.txt"; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+[[ ! -f $DS ]] && res "I uninstall removes daemon_size without a manifest" PASS || res "I uninstall removes daemon_size" FAIL
+rm -f "$SCR/fakesd/Mods/ClusterIntegration/cockpit_size.txt"
+HF=/mnt/app/eso/bin/apps/cluster/hud_feed
+out=$(run)
+echo "$out" | grep -q 'hud arrows:        OFF (trial; create Mods/ClusterIntegration/hud_arrows.txt' && [[ ! -f $HF ]] && res "I no hud_arrows.txt: head-up trial off" PASS || res "I no hud_arrows.txt" FAIL
+: > "$SCR/fakesd/Mods/ClusterIntegration/hud_arrows.txt"; out=$(run)
+[[ "$(cat $HF 2>/dev/null)" == 1 ]] && echo "$out" | grep -q 'hud arrows:        ON, level 1' && res "I empty hud_arrows.txt installs hud_feed with level 1" PASS || { res "I hud_arrows.txt installs hud_feed" FAIL; cat $HF; }
+grep -q "add $HF" "$MOD_PATH/Backup/manifest.txt" && res "I hud_feed recorded as add" PASS || res "I hud_feed recorded as add" FAIL
+out=$(run); echo "$out" | grep -q "skip identical:    $HF" && res "I unchanged hud level is not rewritten" PASS || res "I unchanged hud level" FAIL
+printf '2\r\nside streets too\n' > "$SCR/fakesd/Mods/ClusterIntegration/hud_arrows.txt"; out=$(run)
+[[ "$(cat $HF 2>/dev/null)" == 2 ]] && echo "$out" | grep -q 'hud arrows:        ON, level 2' && res "I hud_arrows.txt starting with 2 sets level 2 (CR ignored)" PASS || { res "I hud level 2" FAIL; cat $HF; }
+printf 'yes; rm -rf /\n' > "$SCR/fakesd/Mods/ClusterIntegration/hud_arrows.txt"; out=$(run)
+[[ "$(cat $HF 2>/dev/null)" == 1 ]] && res "I any other hud_arrows.txt content means level 1" PASS || { res "I hud level from other content" FAIL; cat $HF; }
+rm -f "$SCR/fakesd/Mods/ClusterIntegration/hud_arrows.txt"; out=$(run)
+[[ ! -f $HF ]] && echo "$out" | grep -q "hud arrows:        OFF (removed $HF)" && res "I hud_feed removed when hud_arrows.txt is gone" PASS || res "I hud_feed removed" FAIL
+: > "$SCR/fakesd/Mods/ClusterIntegration/hud_arrows.txt"; run >/dev/null; rm -f "$MOD_PATH/Backup/manifest.txt"; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+[[ ! -f $HF ]] && res "I uninstall removes hud_feed without a manifest" PASS || res "I uninstall removes hud_feed" FAIL
+rm -f "$SCR/fakesd/Mods/ClusterIntegration/hud_arrows.txt"
 rm -rf /mnt/app /fs /ifs "$SCR/jarsrc" /tmp/gal_preload.log
 echo "=== J: review fixes (stub kept without audi/, weak comparator + mtime)"
 setup MH2p_ER_AUG35_P2873 aa aa ""; run >/dev/null; [[ -f $STUB ]] || res "J precondition stub installed" FAIL
@@ -146,12 +186,12 @@ setup MH2p_ER_AUG35_P2873 aa aa ""; run >/dev/null
 sed -i 's/"heartbeatInterval": 2000/"heartbeatInterval": 3000/' "$MOD_PATH/cluster_config.json"; out=$(run)
 grep -q '"heartbeatInterval": 3000' /mnt/app/eso/bin/apps/cluster/cluster_config.json && echo "$out" | grep -q 'backup target:     /mnt/app/eso/bin/apps/cluster/cluster_config.json' && res "J same-size config edit installed (not skipped)" PASS || res "J same-size config edit installed" FAIL
 # same-size, same-counts binary with a new mtime: must be installed
-printf 'payload cluster\n' > "$MOD_PATH/cluster"; run >/dev/null; printf 'payloae cluster\n' > "$MOD_PATH/cluster"; out=$(run)
+printf 'payload cluster\n' > "$MOD_PATH/aa_only/cluster"; run >/dev/null; printf 'payloae cluster\n' > "$MOD_PATH/aa_only/cluster"; out=$(run)
 [[ "$(cat /mnt/app/eso/bin/apps/cluster/cluster)" == "payloae cluster" ]] && res "J same-size same-counts binary installed" PASS || { res "J same-size binary installed" FAIL; echo "$out" | grep cluster/cluster; }
 # unchanged file: still skipped on the next run
 out=$(run); echo "$out" | grep -q 'skip identical:    /mnt/app/eso/bin/apps/cluster/cluster$' && res "J unchanged file still skipped" PASS || res "J unchanged file still skipped" FAIL
 # backup verification still passes with cp -p copies
-printf 'payloaf cluster\n' > "$MOD_PATH/cluster"; out=$(run); echo "$out" | grep -q 'ERROR: backup verify' && res "J backup verify ok with mtime rule" FAIL || res "J backup verify ok with mtime rule" PASS
+printf 'payloaf cluster\n' > "$MOD_PATH/aa_only/cluster"; out=$(run); echo "$out" | grep -q 'ERROR: backup verify' && res "J backup verify ok with mtime rule" FAIL || res "J backup verify ok with mtime rule" PASS
 echo "=== K: signature check ignores the mod's own jars"
 rm -rf "$SCR/refk" && mkdir -p "$SCR/refk/Update/audi" && cp "$REPO/modkit/Mods/ClusterIntegration/Update/audi/ClusterIntegration_StorageMountHandler_stub.jar" "$SCR/refk/Update/audi/" && mkjar "$SCR/refk/lsd.jar" 0 $AA.class
 out=$(JAVA_TOOL_OPTIONS= bash "$REPO/modkit/check_hmi_signatures.sh" "$SCR/zip34/Mods/ClusterIntegration/Update/ClusterIntegration_v0034_beta2_candidate_90d0b76.jar" "$SCR/refk" 2>&1)
@@ -184,10 +224,109 @@ grep -q '"heartbeatInterval": 2500' /mnt/app/eso/bin/apps/cluster/cluster_config
 grep -q 'GAL_CLUSTER_INSET_LEFT=480' /mnt/app/eso/bin/apps/cluster/gal_env && res "N changed gal_env installed" PASS || res "N changed gal_env installed" FAIL
 out=$(run); echo "$out" | grep -q 'skip identical:    /mnt/app/eso/bin/apps/cluster/gal_env' && res "N unchanged gal_env skipped by content" PASS || res "N unchanged gal_env skipped" FAIL
 ls "$MOD_PATH/Backup" | grep -q 'cluster_config.json.backup' && res "N backup of the replaced config exists" PASS || res "N backup exists" FAIL
+echo "=== P: a same-length edit of a staged text file is a change"
+setup MH2p_ER_AUG35_P2711 aa aa "enable_carplay_altscreen.txt"
+printf 'GAL_CLUSTER_INSET_LEFT=480\n' > "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"
+printf 'large=500,155,940,360\n' > "$SCR/fakesd/Mods/ClusterIntegration/altscreen_conf.txt"
+run >/dev/null
+printf 'GAL_CLUSTER_INSET_LEFT=490\n' > "$SCR/fakesd/Mods/ClusterIntegration/gal_env.txt"
+printf 'large=500,155,940,390\r\n' > "$SCR/fakesd/Mods/ClusterIntegration/altscreen_conf.txt"
+out=$(run)
+grep -q 'GAL_CLUSTER_INSET_LEFT=490' /mnt/app/eso/bin/apps/cluster/gal_env && res "P gal_env: 480 -> 490 installed" PASS || res "P gal_env: 480 -> 490 installed" FAIL
+[[ "$(cat /mnt/app/eso/bin/apps/cluster/altscreen.conf 2>/dev/null)" == 'large=500,155,940,390' ]] && res "P altscreen.conf: 360 -> 390 installed" PASS || res "P altscreen.conf: 360 -> 390 installed" FAIL
+out=$(run)
+echo "$out" | grep -q 'skip identical:    /mnt/app/eso/bin/apps/cluster/gal_env' && echo "$out" | grep -q 'skip identical:    /mnt/app/eso/bin/apps/cluster/altscreen.conf' && res "P unchanged files skipped on the next run" PASS || res "P unchanged files skipped on the next run" FAIL
 rm -rf /mnt/app /fs /ifs "$SCR/jarsrc" /tmp/gal_preload.log
+echo "=== Q: navigation box (nav_box.txt): dog.so and one more dependency in the navigation's libwatchdog.so"
+NV=/mnt/app/navigation; AC=/mnt/app/eso/bin/apps/cluster; NB="$SCR/fakesd/Mods/ClusterIntegration/nav_box.txt"
+PY="$(command -v python3)"; RABS="$(cd "$REPO" && pwd)"
+navsetup() { # $1 release  $2 spare slots  $3 size of the navigation program
+  setup "$1" aa aa ""; mkdir -p $NV; "$PY" "$RABS/modkit/test/fake_watchdog.py" $NV/libwatchdog.so "$2"; chmod 755 $NV/libwatchdog.so
+  "$PY" -c 'import sys; open(sys.argv[1], "wb").truncate(int(sys.argv[2]))' $NV/navStartup "$3"; cp $NV/libwatchdog.so "$SCR/wd.orig"
+}
+standin() { printf '#!/bin/sh\nexec %s %s/src/navhook/add_needed.py "$@"\n' "$PY" "$RABS" > "$MOD_PATH/navhook/addneeded"; }
+broken() { printf '#!/bin/sh\nexit 126\n' > "$MOD_PATH/navhook/addneeded"; }
+needs() { "$PY" "$RABS/src/navhook/add_needed.py" check $NV/libwatchdog.so dog.so >/dev/null 2>&1; }
+noswitch() { [[ ! -f $AC/komo_feed && ! -f $AC/komo_show && ! -f $AC/komo_hook ]]; }
+navsetup MH2p_ER_AUG35_P2711 4 47516812; out=$(run)
+echo "$out" | grep -q 'nav box:           OFF (trial, Audi P2711 and P2873; create Mods/ClusterIntegration/nav_box.txt' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && noswitch && res "Q no nav_box.txt: off, navigation untouched" PASS || res "Q no nav_box.txt" FAIL
+touch "$NB"; out=$(run)
+echo "$out" | grep -q 'nav box:           skipped (the helper navhook/addneeded does not run on this unit; nothing changed)' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so && ! -f $NV/libwatchdog.so.orig ]] && noswitch && res "Q the unit's helper does not run here: skipped, nothing changed" PASS || { res "Q helper does not run" FAIL; echo "$out" | grep 'nav box'; }
+standin; out=$(run)
+echo "$out" | grep -q 'nav box:           ON (trial' && needs && cmp -s "$MOD_PATH/navhook/dog.so" $NV/dog.so && res "Q installed: dog.so in place and named by libwatchdog.so" PASS || { res "Q installed" FAIL; echo "$out" | grep -E 'nav box|ERROR'; }
+cmp -s $NV/libwatchdog.so.orig "$SCR/wd.orig" && cmp -s "$MOD_PATH/Backup/libwatchdog.so.original" "$SCR/wd.orig" && res "Q original kept next to the library and on the card" PASS || res "Q original kept" FAIL
+[[ -f $AC/komo_feed && -f $AC/komo_show && -f $AC/komo_hook ]] && res "Q the three switches are set" PASS || res "Q switches set" FAIL
+grep -q "replace $NV/libwatchdog.so backup=$MOD_PATH/Backup/libwatchdog.so.original" "$MOD_PATH/Backup/manifest.txt" && grep -q "add $NV/dog.so" "$MOD_PATH/Backup/manifest.txt" && grep -q "add $AC/komo_hook" "$MOD_PATH/Backup/manifest.txt" && res "Q recorded in the manifest" PASS || res "Q manifest" FAIL
+[[ "$(ls -l $NV/libwatchdog.so | awk '{print $5}')" == "$(ls -l "$SCR/wd.orig" | awk '{print $5}')" && -x $NV/libwatchdog.so && -x $NV/dog.so ]] && res "Q same size, both readable and executable" PASS || res "Q size and mode" FAIL
+ls /tmp/cluster_addneeded.* /tmp/cluster_watchdog.* $NV/*.new >/dev/null 2>&1 && res "Q no work files left" FAIL || res "Q no work files left" PASS
+cp $NV/libwatchdog.so "$SCR/wd.patched"; out=$(run)
+echo "$out" | grep -q 'nav box:           libwatchdog.so names dog.so already' && echo "$out" | grep -q "skip identical:    $NV/dog.so" && cmp -s $NV/libwatchdog.so "$SCR/wd.patched" && cmp -s $NV/libwatchdog.so.orig "$SCR/wd.orig" && res "Q second run changes nothing" PASS || { res "Q second run" FAIL; echo "$out" | grep -E 'nav box|dog.so'; }
+rm -f "$NB"; out=$(run)
+cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so && ! -f $NV/libwatchdog.so.orig ]] && noswitch && echo "$out" | grep -q "restore original:  $NV/libwatchdog.so" && res "Q without nav_box.txt: original bytes back, dog.so and switches gone" PASS || { res "Q removed with the file" FAIL; echo "$out" | grep -E 'nav box|restore|dog.so'; }
+touch "$NB"; run >/dev/null; needs || res "Q precondition: installed again" FAIL
+rm -f "$MOD_PATH/Backup/manifest.txt"; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so && ! -f $NV/libwatchdog.so.orig ]] && noswitch && res "Q uninstall: original bytes back, dog.so and switches gone (no manifest)" PASS || res "Q uninstall" FAIL
+run >/dev/null; needs || res "Q precondition: installed a third time" FAIL
+broken; out=$(uninst)
+cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && echo "$out" | grep -q "restore original:  $NV/libwatchdog.so.orig -> $NV/libwatchdog.so" && res "Q uninstall without a working helper: the kept original goes back" PASS || { res "Q uninstall without helper" FAIL; echo "$out" | grep -E 'nav box|restore'; }
+standin; : > "$NB"; run >/dev/null; needs || res "Q precondition: installed a fourth time" FAIL
+broken; rm -f $NV/libwatchdog.so.orig "$MOD_PATH/Backup"/libwatchdog.so.original*; out=$(uninst)
+needs && cmp -s "$MOD_PATH/navhook/dog.so" $NV/dog.so && noswitch && echo "$out" | grep -q "nav box:           WARN could not take dog.so out of $NV/libwatchdog.so" && res "Q no helper and no copy: dog.so stays with the library that needs it, switches gone" PASS || { res "Q dog.so stays" FAIL; echo "$out" | grep -E 'nav box|restore'; }
+standin; out=$(uninst)
+cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && res "Q a later uninstall with a working helper finishes the job" PASS || res "Q later uninstall" FAIL
+navsetup MH2p_ER_AUG35_P2711 4 48000000; touch "$NB"; standin; out=$(run)
+echo "$out" | grep -q 'nav box:           skipped (the navigation program is none of the builds the hook was written for: 48000000 bytes, known are 47516812 47923536' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && noswitch && res "Q another navigation build: skipped, nothing changed" PASS || { res "Q another build" FAIL; echo "$out" | grep 'nav box'; }
+navsetup MH2p_ER_AUG35_P2711 0 47516812; touch "$NB"; standin; out=$(run)
+echo "$out" | grep -q 'nav box:           skipped (libwatchdog.so cannot take the dependency: addneeded: no spare slot' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && noswitch && res "Q library without a spare slot: skipped, nothing changed" PASS || { res "Q no spare slot" FAIL; echo "$out" | grep 'nav box'; }
+navsetup MH2p_ER_AUG35_P2873 4 47923536; touch "$NB"; standin; out=$(run)
+echo "$out" | grep -q 'nav box:           ON (trial' && needs && cmp -s "$MOD_PATH/navhook/dog.so" $NV/dog.so && cmp -s $NV/libwatchdog.so.orig "$SCR/wd.orig" && [[ -f $AC/komo_feed && -f $AC/komo_show && -f $AC/komo_hook ]] && res "Q P2873 with its navigation build: installed like on P2711" PASS || { res "Q P2873 installed" FAIL; echo "$out" | grep -E 'nav box|ERROR'; }
+rm -f "$NB"; out=$(run)
+cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so && ! -f $NV/libwatchdog.so.orig ]] && noswitch && res "Q P2873 without nav_box.txt: original bytes back" PASS || { res "Q P2873 removed" FAIL; echo "$out" | grep -E 'nav box|ERROR'; }
+navsetup MH2p_ER_AUG35_P2873 4 48000000; touch "$NB"; standin; out=$(run)
+echo "$out" | grep -q 'nav box:           skipped (the navigation program is none of the builds' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && noswitch && res "Q P2873 with an unknown navigation build: skipped, nothing changed" PASS || { res "Q P2873 unknown build" FAIL; echo "$out" | grep 'nav box'; }
+HA="$SCR/fakesd/Mods/ClusterIntegration/hud_arrows.txt"; HF2=/mnt/app/eso/bin/apps/cluster/hud_feed
+navsetup MH2p_ER_AUG35_P2711 4 47516812; touch "$HA"; standin; out=$(run)
+echo "$out" | grep -q 'hud scene:         ON (the navigation hook draws the arrow on the head-up display, without the box in the cockpit)' && needs && cmp -s "$MOD_PATH/navhook/dog.so" $NV/dog.so && [[ -f $AC/komo_hook && -f $HF2 && ! -f $AC/komo_feed && ! -f $AC/komo_show ]] && echo "$out" | grep -q 'nav box:           OFF (trial' && res "Q hud_arrows.txt alone: hook and its switch, no box switches" PASS || { res "Q hud_arrows alone" FAIL; echo "$out" | grep -E 'nav box|hud|ERROR'; }
+touch "$NB"; out=$(run)
+echo "$out" | grep -q 'hud scene:         ON (the navigation hook draws the arrow on the head-up display, with the box in the cockpit)' && echo "$out" | grep -q 'nav box:           ON (trial' && [[ -f $AC/komo_hook && -f $AC/komo_feed && -f $AC/komo_show ]] && needs && res "Q hud_arrows.txt and nav_box.txt: all three switches" PASS || { res "Q hud and box" FAIL; echo "$out" | grep -E 'nav box|hud|ERROR'; }
+rm -f "$NB"; out=$(run)
+[[ -f $AC/komo_hook && ! -f $AC/komo_feed && ! -f $AC/komo_show ]] && needs && echo "$out" | grep -q "nav box:           removed $AC/komo_show" && res "Q nav_box.txt taken away, hud_arrows.txt stays: box switches go, the hook stays" PASS || { res "Q box off, hud stays" FAIL; echo "$out" | grep -E 'nav box|hud|ERROR'; }
+touch "$NB"; rm -f "$HA"; out=$(run)
+[[ -f $AC/komo_hook && -f $AC/komo_feed && -f $AC/komo_show && ! -f $HF2 ]] && needs && ! echo "$out" | grep -q 'hud scene' && res "Q hud_arrows.txt taken away, nav_box.txt stays: the box as before, no hud line" PASS || { res "Q hud off, box stays" FAIL; echo "$out" | grep -E 'nav box|hud|ERROR'; }
+rm -f "$NB"; out=$(run)
+cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so && ! -f $NV/libwatchdog.so.orig ]] && noswitch && res "Q neither file: original bytes back, everything gone" PASS || { res "Q neither" FAIL; echo "$out" | grep -E 'nav box|hud|ERROR'; }
+navsetup MH2p_ER_AUG35_P2718 4 47516812; touch "$HA"; standin; out=$(run)
+echo "$out" | grep -q 'hud scene:         OFF (the arrow on the head-up display needs the navigation hook, Audi software P2711 and P2873 only, this is oem=AU sw=2718' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so && -f $HF2 ]] && noswitch && res "Q hud_arrows.txt on another Audi software: feed on, no hook, said so" PASS || { res "Q hud on P2718" FAIL; echo "$out" | grep -E 'nav box|hud|ERROR'; }
+navsetup MH2p_ER_AUG35_P2711 4 48000000; touch "$HA"; standin; out=$(run)
+echo "$out" | grep -q 'hud scene:         OFF (the navigation hook could not be installed' && [[ ! -f $NV/dog.so ]] && noswitch && res "Q hud_arrows.txt with an unknown navigation build: no hook, said so" PASS || { res "Q hud unknown build" FAIL; echo "$out" | grep -E 'nav box|hud|ERROR'; }
+rm -f "$HA"
+NT="$SCR/fakesd/Mods/ClusterIntegration/nav_box_tabs.txt"; NF="$SCR/fakesd/Mods/ClusterIntegration/nav_flag.txt"
+navsetup MH2p_ER_AUG35_P2711 4 47516812; touch "$NB"; standin; out=$(run)
+echo "$out" | grep -q 'nav box tabs:      OFF (trial; create Mods/ClusterIntegration/nav_box_tabs.txt' && echo "$out" | grep -q 'nav flag:          OFF (trial; create Mods/ClusterIntegration/nav_flag.txt' && [[ ! -f $AC/komo_tab && ! -f $AC/komo_dest ]] && res "Q box without nav_box_tabs.txt and nav_flag.txt: both off, said so" PASS || { res "Q tabs and flag off" FAIL; echo "$out" | grep -E 'nav box|nav flag'; }
+touch "$NT" "$NF"; out=$(run)
+echo "$out" | grep -q 'nav box tabs:      ON (trial' && echo "$out" | grep -q 'nav flag:          ON (trial' && [[ -f $AC/komo_tab && -f $AC/komo_dest ]] && grep -q "add $AC/komo_tab" "$MOD_PATH/Backup/manifest.txt" && grep -q "add $AC/komo_dest" "$MOD_PATH/Backup/manifest.txt" && res "Q nav_box_tabs.txt and nav_flag.txt with the box: both switches set and recorded" PASS || { res "Q tabs and flag on" FAIL; echo "$out" | grep -E 'nav box|nav flag'; }
+echo test > $AC/komo_dest; out=$(run)
+[[ "$(cat $AC/komo_dest)" == test ]] && echo "$out" | grep -q 'nav flag:          ON (trial' && res "Q a switch that is there keeps its content" PASS || res "Q switch content kept" FAIL
+rm -f "$NB"; touch "$HA"; out=$(run)
+[[ ! -f $AC/komo_tab && -f $AC/komo_dest ]] && echo "$out" | grep -q "nav box tabs:      removed $AC/komo_tab" && echo "$out" | grep -q 'nav box tabs:      ignored (nav_box_tabs.txt needs the box in the cockpit' && echo "$out" | grep -q 'nav flag:          ON (trial' && res "Q head-up display without the box: the flag stays, the tab switch goes and is called ignored" PASS || { res "Q flag with hud only" FAIL; echo "$out" | grep -E 'nav box|nav flag'; }
+rm -f "$HA"; out=$(run)
+[[ ! -f $AC/komo_tab && ! -f $AC/komo_dest ]] && echo "$out" | grep -q "nav flag:          removed $AC/komo_dest" && echo "$out" | grep -q 'nav flag:          ignored (nav_flag.txt needs the navigation hook' && res "Q neither box nor head-up display: the flag switch goes and is called ignored" PASS || { res "Q flag without hook" FAIL; echo "$out" | grep -E 'nav box|nav flag'; }
+touch "$NB"; run >/dev/null; rm -f "$NT" "$NF"; out=$(run)
+[[ ! -f $AC/komo_tab && ! -f $AC/komo_dest && -f $AC/komo_show ]] && echo "$out" | grep -q "nav box tabs:      removed $AC/komo_tab" && echo "$out" | grep -q "nav flag:          removed $AC/komo_dest" && res "Q the two files taken away: switches removed, the box stays" PASS || { res "Q tabs and flag removed" FAIL; echo "$out" | grep -E 'nav box|nav flag'; }
+touch "$NT" "$NF"; run >/dev/null; [[ -f $AC/komo_tab && -f $AC/komo_dest ]] || res "Q precondition: tab and flag switches set again" FAIL
+rm -f "$MOD_PATH/Backup/manifest.txt"; "$M" "$MOD_PATH/uninstall.sh" >/dev/null 2>&1
+[[ ! -f $AC/komo_tab && ! -f $AC/komo_dest ]] && noswitch && res "Q uninstall removes the tab and flag switches (no manifest)" PASS || res "Q uninstall tab and flag" FAIL
+navsetup MH2p_ER_AUG35_P2718 4 47516812; touch "$NB" "$NT" "$NF"; standin; out=$(run)
+echo "$out" | grep -q 'nav box tabs:      ignored' && echo "$out" | grep -q 'nav flag:          ignored' && [[ ! -f $AC/komo_tab && ! -f $AC/komo_dest ]] && res "Q another Audi software: tab and flag files ignored" PASS || { res "Q tabs and flag on P2718" FAIL; echo "$out" | grep -E 'nav box|nav flag'; }
+rm -f "$NT" "$NF"
+navsetup MH2p_ER_AUG35_P2718 4 47516812; touch "$NB"; standin; out=$(run)
+echo "$out" | grep -q 'nav box:           ignored (nav_box.txt works on Audi software P2711 and P2873 only, this is oem=AU sw=2718)' && cmp -s $NV/libwatchdog.so "$SCR/wd.orig" && [[ ! -f $NV/dog.so ]] && noswitch && res "Q another Audi software (P2718): ignored, nothing changed" PASS || { res "Q P2718 ignored" FAIL; echo "$out" | grep 'nav box'; }
+setup MH2p_ER_AUG35_P2711 aa aa "nav_box.txt"; standin; out=$(run)
+echo "$out" | grep -q "nav box:           skipped (no navigation under $NV)" && res "Q no navigation folder: skipped" PASS || { res "Q no navigation folder" FAIL; echo "$out" | grep 'nav box'; }
+rm -rf /mnt/app /fs /ifs "$SCR/jarsrc" "$SCR/wd.orig" "$SCR/wd.patched" /tmp/gal_preload.log
 echo "=== O: gal wrapper starts the cluster daemon when it is missing"
 setup MH2p_ER_AUG35_P2873 aa aa ""; run >/dev/null
-printf '#!/bin/sh\necho "daemon-stub $*"\nsleep 20\n' > "$MOD_PATH/cluster"; run >/dev/null   # a daemon stand-in that stays alive
+printf '#!/bin/sh\necho "daemon-stub $*"\nsleep 20\n' > "$MOD_PATH/aa_only/cluster"; run >/dev/null   # a daemon stand-in that stays alive
 printf '#!/bin/sh\nexit 0\n' > /mnt/app/eso/bin/apps/gal.real; chmod 755 /mnt/app/eso/bin/apps/gal.real /mnt/app/eso/bin/apps/cluster/cluster
 pkill -f '^/bin/sh /mnt/app/eso/bin/apps/cluster/cluster daemon' 2>/dev/null; rm -f /tmp/gal_preload.log
 PATH="$SCR/stubs:$PATH" mksh /mnt/app/eso/bin/apps/gal >/dev/null 2>&1; sleep 1
